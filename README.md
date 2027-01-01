@@ -33,7 +33,7 @@ These try it for real, as whole programs:
 sh apps/helix/check.sh
 ```
 
-Your own program goes into a folder under `apps`, with `Dep { name: "helix", .. }` in its `package.blood`.
+Your own program goes into a folder under `apps`. It is listed in `workspace.blood`, and has `Dep { name: "helix", .. }` in its `package.blood`.
 
 ## Saving something
 
