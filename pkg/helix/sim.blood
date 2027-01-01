@@ -1,0 +1,296 @@
+/// Five machines and seven who write and read, while machines crash, lose their disks or have them rot, and the network drops, holds back, doubles and mixes up
+/// what is sent, or falls apart. Whatever was said to be saved has to be there, once, and in the end everywhere.
+namespace helix
+
+enum Load { Mail { group: u64, mail: Mail }, Met { all: Vec<About> }, Write { who: u64, id: u64, ops: Vec<Op> }, Read { who: u64, low: u64, key: str } }
+struct Fly { at: u64, to: u64, load: Load }
+/// One who writes 1, 2, 3.. to a key of its own, each only after the one before is saved.
+struct Writer { sent: u64 = 0, saved: u64 = 0, id: u64 = 0, race: u64 = 0, since: u64 = 0, ops: Vec<Op> = [] }
+/// `group`: 0 while it belongs to none. `met`: when it last asked who is there.
+struct Site { id: u64, was: u64 = 0, back: u64 = 0, side: u64 = 0, asked: u64 = 0, applied: u64 = 0, group: u64 = 1, met: u64 = 0, data: bool = false, closed: Vec<u64> = [] }
+struct Ring {
+    copies_wanted: u64, reading: bool
+    sites: Vec<Site>, nodes: Vec<Option<Node>>, writers: Vec<Writer>, air: Vec<Fly> = [], now: u64 = 1_000, dice: u64, whole: u64 = 0, bad: Vec<str> = [], tags: Map<u64, (u64, u64, str)>, tag: u64 = 0
+    chiefs: Map<u64, u64>, list: Map<u64, Vec<u8>>, won: Map<str, u64>, trouble: bool = true, writes: bool = true
+    crashes: u64 = 0, wiped: u64 = 0, rotted: u64 = 0, reads: u64 = 0, elected: u64 = 0, copies: u64 = 0, mends: u64 = 0, ids: u64 = 100
+    /// Two groups that began apart, and can not reach each other until then.
+    kind: Option<Apart> = .None, until: u64 = 0, moved: u64 = 0
+}
+const SITES: u64 = 5
+/// Of two groups that begin apart, which have records when they meet. `Late`: the second gets its first ones at about that time.
+@derive(std.Eq, std.Show, Copy) pub enum Apart { First, Both, Late, Neither }
+fn roll(mut w: Ring, n: u64) -> u64 { w.dice = shifted(w.dice); (w.dice >> 11) % n }
+fn sim_rules(copies: u64) -> Rules { Rules { copies, gone: 5_000, stay: 15, compare: 1_500 } }
+fn place_of(i: u64) -> str { "p${i % 4}" }
+fn as_member(i: u64, id: u64, votes: bool) -> Member { Member { id, machine: i + 1, place: place_of(i), votes } }
+
+fn ring(seed: u64) -> Ring {
+    let w = Ring { copies_wanted: if seed % 3 == 0 { 5 } else { 3 }, reading: seed % 4 != 1, sites: [], nodes: [], writers: [], dice: seed * 7_919 + 1, tags: Map.new(), chiefs: Map.new(), list: Map.new(), won: Map.new() }
+    for i in 0..SITES { w.sites.push(Site { id: i + 1 }); w.nodes.push(.None) }
+    for _ in 0u64..7u64 { w.writers.push(Writer {}) }
+    w
+}
+
+fn send(mut w: Ring, to: u64, load: Load) {
+    let times: u64 = 1
+    if w.trouble { if roll(mut w, 20) == 0 { return }; if roll(mut w, 20) == 0 { times = 2 } }
+    for _ in 0..times { let slow = if w.trouble && roll(mut w, 50) == 0 { 3_000u64 } else { 30u64 }; w.air.push(Fly { at: w.now + 1 + roll(mut w, slow), to, load: load.clone() }) }
+}
+/// Whether these reach each other.
+fn near(w: Ring, i: u64, j: u64) -> bool { w.sites[i].side == w.sites[j].side && (w.now >= w.until || (i < 3) == (j < 3)) }
+/// What the others say of themselves at this moment.
+fn heard_of(w: Ring, i: u64) -> Vec<About> {
+    let v: Vec<About> = []
+    for j in 0..w.sites.len() {
+        if j == i || !near(w, i, j) { continue }
+        let t = w.sites[j].clone()
+        if t.group == 0 { v.push(About { group: 0, me: as_member(j, t.id, false), closed: t.closed }); continue }
+        if w.nodes[j] is .Some(n) { v.push(About { group: t.group, me: as_member(j, t.id, false), data: t.data, led: n.leader != 0, closed: t.closed }) }
+    }
+    v
+}
+fn site_of(w: Ring, id: u64) -> Option<u64> { for i in 0..w.sites.len() { if w.sites[i].id == id { return .Some(i) } }; .None }
+
+/// Whatever site `i` does next: it ends as it should with everything on the disk, or it has to begin anew.
+fn act(d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>>, mut w: Ring, i: u64, load: Option<Load>) {
+    let taken = std.mem.replace(mut w.nodes[i], .None)
+    let .Some(n) = move taken else { return }
+    let now = w.now
+    let ended: Option<Broken> = .None
+    let (group, goes) = (n.group * 1_000_000_000, false)
+    let tag = w.tag + 1
+    provide { Disk.Memory(std.sync.Shared.share(d[i])) } {
+        ended = try {
+            match load {
+                .None => tick(mut n, now)?
+                .Some(.Mail { group: of, mail }) => if of == n.group { hear(mut n, mail, now)? }
+                .Some(.Met { all }) => { goes = meet(mut n, Crew { all: [] }, all, now)? }
+                .Some(.Write { who, id, ops }) => { w.tag = tag; w.tags.insert(tag, (who, id, "")); want(mut n, tag, id, ops.clone())? }
+                .Some(.Read { who, low, key }) => { w.tag = tag; w.tags.insert(tag, (who, low, key.clone())); ask(mut n, tag, .Get { key: key.clone() }) }
+            }
+            settle(mut n, now)?
+            if !w.sites[i].data { w.sites[i].data = has_records()? }
+            if may_go(n, now) { goes = true }
+            for at in w.sites[i].applied + 1..n.applied + 1 {
+                if at < n.first { continue }
+                let b = bytes_of(Disk.entry(at)?)
+                if w.list.lookup(group + at) is .Some(x) { if x != b { w.bad.push("site $i did something else at $at") } } else { w.list.insert(group + at, b) }
+            }
+            .None
+        } catch { e => .Some(e.clone()) }
+    }
+    if ended is .Some(e) { if !e.rotten || w.rotted == 0 { w.bad.push("site $i: ${e.why}") }; wipe(d, mut w, i); return }
+    if goes {
+        if w.sites[i].data { w.bad.push("site $i left a group that has records") }
+        w.sites[i].closed.push(n.group)
+        w.moved += 1
+        wipe(d, mut w, i)
+        return
+    }
+    if n.spoilt { if w.rotted == 0 { w.bad.push("site $i was sent away for nothing") }; w.mends += 1; wipe(d, mut w, i); return }
+    w.sites[i].applied = n.applied
+    if leads(n) { if w.chiefs.lookup(group + n.term) is .Some(x) { if x != n.me { w.bad.push("two lead in term ${n.term}") } } else { w.chiefs.insert(group + n.term, n.me); w.elected += 1 } }
+    for m in n.out { if m.say is .Copy { n: 0, .. } { w.copies += 1 }; if site_of(w, m.to) is .Some(j) { if near(w, i, j) { send(mut w, j, .Mail { group: n.group, mail: m.clone() }) } } }
+    for (t, r) in n.done { if w.tags.remove(t) is .Some(x) { if !(w.trouble && roll(mut w, 15) == 0) { heard(mut w, x, r) } } }
+    // It dies just after it has promised its vote, and is back at once.
+    let promised = n.out.any({ m => m.say is .Vote { yes: true, trial: false } })
+    n.out = []
+    n.done = []
+    if w.trouble && promised && roll(mut w, 3) == 0 { w.crashes += 1; crash(d[i]); w.sites[i].back = w.now + 10; return }
+    w.nodes[i] = .Some(move n)
+}
+fn heard(mut w: Ring, x: (u64, u64, str), r: Reply) {
+    let c = x.0
+    match r {
+        .Done { did } => {
+            if w.writers[c].id != x.1 { return }
+            // Of those who want the same thing one wins, and hears so each time.
+            let key = "race ${w.writers[c].race}"
+            if w.kind is .None && did[1] == .Ok { if w.won.lookup(key) is .Some(o) { if o != c { w.bad.push("two have won") } } else { w.won.insert(key, c) } }
+            w.writers[c].saved = w.writers[c].sent
+            w.writers[c].id = 0
+        }
+        .Found { rows } => {
+            w.reads += 1
+            let v: u64 = if rows.is_empty() { 0 } else { try { let r = bind.reader(rows[0].value.view_of())?; bind.Pack.unpack(rows[0].value.view_of(), mut r)? } catch { _ => 999_999_999 } }
+            if (v < x.1 || v > w.writers[c].sent) && w.rotted == 0 { w.bad.push("read $v, where ${x.1} had been saved and ${w.writers[c].sent} sent") }
+        }
+        _ => ()
+    }
+}
+fn wipe(d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>>, mut w: Ring, i: u64) {
+    w.ids += 1
+    empty(d[i], w.ids, 0)
+    w.sites[i].group = 0
+    w.sites[i].data = false
+    w.sites[i].was = w.sites[i].id
+    w.sites[i].id = w.ids
+    w.sites[i].applied = 0
+    w.sites[i].back = w.now + 200
+}
+fn chief(w: Ring) -> Option<u64> { for i in 0..w.sites.len() { if w.nodes[i] is .Some(n) { if leads(n) && n.commit >= n.began { return .Some(i) } } }; .None }
+/// Whether all is so well that one disk may be lost.
+fn sound(w: Ring) -> bool {
+    if w.sites.any({ x => x.group != w.sites[0].group }) { return false }
+    let .Some(c) = chief(w) else { return false }
+    for i in 0..w.sites.len() { if w.nodes[i] is .None || w.sites[i].side != 0 { return false } }
+    if w.nodes[c] is .Some(n) { let v = votes_in(n); if v.len() < w.copies_wanted { return false }; for id in v { if site_of(w, id) is .None || (id != n.me && !ready(n, id, w.now)) { return false } }; if n.members[n.members.len() - 1].0 > n.commit || !before_in(n).is_empty() { return false } }
+    true
+}
+
+fn step(d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>>, mut w: Ring) {
+    w.now += 10
+    if w.trouble {
+        // Whoever leads has the hardest time.
+        let i = if roll(mut w, 2) == 0 { (if chief(w) is .Some(x) { x } else { 0 }) } else { roll(mut w, w.sites.len()) }
+        let what = roll(mut w, 2_000)
+        if what < 12 && w.nodes[i] is .Some(_) { w.crashes += 1; w.nodes[i] = .None; crash(d[i]); w.sites[i].back = w.now + roll(mut w, if roll(mut w, 2) == 0 { 50 } else { 4_000 }) }
+        // It falls apart for a while: anyhow, or with one alone on its side.
+        if what >= 12 && what < 24 && w.now > w.whole { let alone = roll(mut w, 2) == 0; for j in 0..w.sites.len() { w.sites[j].side = if alone { if j == i { 1 } else { 0 } } else { roll(mut w, 2) } }; w.whole = w.now + 500 + roll(mut w, 4_000) }
+        if w.now > w.whole { for j in 0..w.sites.len() { w.sites[j].side = 0 } }
+        if what >= 60 && what < 80 { if sound(w) { w.wiped += 1; w.nodes[i] = .None; wipe(d, mut w, i) } }
+    }
+    for i in 0..w.sites.len() {
+        if w.now >= w.sites[i].back && w.now - w.sites[i].met > 300 && (w.sites[i].group == 0 || w.nodes[i] is .Some(_)) {
+            w.sites[i].met = w.now
+            let all = heard_of(w, i)
+            if w.sites[i].group != 0 { w.air.push(Fly { at: w.now + roll(mut w, 700), to: i, load: .Met { all } }) } else if best_group(all, w.sites[i].closed) is .Some(x) { w.sites[i].group = x.group; empty(d[i], w.sites[i].id, x.group) }
+        }
+        if w.sites[i].group != 0 && w.nodes[i] is .None && w.now >= w.sites[i].back {
+            let seed = roll(mut w, 1_000_000_000)
+            let now = w.now
+            let n: Option<Node> = .None
+            provide { Disk.Memory(std.sync.Shared.share(d[i])) } { n = try { .Some(node_open(sim_rules(w.copies_wanted), now, seed)?) } catch { _ => .None } }
+            if n is .None { w.bad.push("site $i can not be read") }
+            w.nodes[i] = move n
+        }
+        act(d, mut w, i, .None)
+        // Whoever is no member asks to be one.
+        if w.now - w.sites[i].asked > 700 {
+            w.sites[i].asked = w.now
+            let in_it = if w.nodes[i] is .Some(n) { members_of(n).any({ m => m.id == n.me }) && n.leader != 0 } else { true }
+            if !in_it { let m = as_member(i, w.sites[i].id, false); let was = w.sites[i].was; for j in 0..w.sites.len() { if j != i && near(w, i, j) { let group = w.sites[i].group; let to = w.sites[j].id; send(mut w, j, .Mail { group, mail: Mail { from: m.id, to, term: 0, say: .Join { me: m.clone(), was } } }) } } }
+        }
+    }
+    let (due, later): (Vec<Fly>, Vec<Fly>) = ([], [])
+    for f in w.air { if f.at <= w.now { due.push(f.clone()) } else { later.push(f.clone()) } }
+    w.air = later
+    for f in due { act(d, mut w, f.to, .Some(f.load.clone())) }
+    for c in 0..w.writers.len() {
+        if w.writers[c].id == 0 && w.writes && may_write(w, c) && roll(mut w, 5) == 0 {
+            let v = w.writers[c].sent + 1
+            w.writers[c].sent = v
+            w.writers[c].id = 1_000_000 + v * 100 + c
+            w.writers[c].since = 0
+            w.writers[c].race = v / 3
+            w.writers[c].ops = [.Put { key: "of $c", value: bytes_of(v) }, .Once { key: "race ${v / 3}", value: bytes_of(c) }]
+        }
+        if w.writers[c].id != 0 && w.now - w.writers[c].since > 400 { w.writers[c].since = w.now; let to = whom(mut w, c); let l: Load = .Write { who: c, id: w.writers[c].id, ops: w.writers[c].ops.clone() }; send(mut w, to, l) }
+        if w.reading && roll(mut w, 10) == 0 { let to = roll(mut w, w.sites.len()); let l: Load = .Read { who: c, low: w.writers[c].saved, key: "of $c" }; send(mut w, to, l) }
+    }
+}
+fn may_write(w: Ring, c: u64) -> bool { match w.kind { .None | .Some(.First) | .Some(.Both) => true, .Some(.Late) => c < 4 || w.now >= w.until, .Some(.Neither) => w.now > 55_000 } }
+/// Whom writer `c` turns to. With two groups it does not know which one leads where.
+fn whom(mut w: Ring, c: u64) -> u64 {
+    let any = roll(mut w, w.sites.len())
+    match w.kind {
+        .None => if chief(w) is .Some(x) { x } else { any }
+        // Until they are one, as the other group may take what it is given.
+        .Some(.First) => if w.sites.any({ x => x.group == w.sites[3].group && x.id < 4 }) || w.sites.all({ x => x.group == w.sites[0].group }) { any } else { any % 3 }
+        .Some(_) => if w.now < w.until { any % 3 + (if c < 4 { 0 } else { 3 }) } else { any }
+    }
+}
+fn told_of(w: Ring, i: u64, c: u64) -> str {
+    let out = ""
+    if w.nodes[i] is .Some(n) { out.push("it: ${n.me} term ${n.term} last ${n.last} commit ${n.commit} applied ${n.applied} first ${n.first} leader ${n.leader} takes ${n.taking}; ") } else { out.push("it is down; ") }
+    if w.nodes[c] is .Some(n) { out.push("leader: ${n.me} term ${n.term} last ${n.last} first ${n.first} commit ${n.commit}; "); for p in n.peers { if p.id == w.sites[i].id { out.push("next ${p.next} has ${p.has} sent ${p.sent} heard ${p.heard} of ${w.now}"); if p.copy is .Some(x) { out.push(" copy ${x.copy} part ${x.n} at ${x.at} sent ${x.sent}") } } } }
+    out
+}
+fn same_everywhere(d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>>, mut w: Ring) {
+    let .Some(c) = chief(w) else { w.bad.push("nobody leads in the end"); for i in 0..w.sites.len() { if w.nodes[i] is .Some(n) { w.bad.push("  ${n.me}: term ${n.term}, vote ${n.vote}, last ${n.last} of ${n.last_term}, commit ${n.commit}, first ${n.first}, leader ${n.leader}, voters ${votes_in(n)} since ${n.members[n.members.len() - 1].0} of ${n.members.len()}, all ${[m.id for m in members_of(n)]}") } else { w.bad.push("  site $i is down") } }; return }
+    if w.nodes[c] is .Some(n) { if votes_in(n).len() != w.copies_wanted || members_of(n).len() != w.sites.len() { w.bad.push("in the end there are ${votes_in(n).len()} voters of ${members_of(n).len()}") }; if spread([m.clone() for m in members_of(n) if m.votes]) != std.num.min(w.copies_wanted, 4) { w.bad.push("the copies are not apart") } }
+    let good = plate(d[c])
+    for i in 0..w.sites.len() { let p = plate(d[i]); if p.rows != good.rows { w.bad.push("site $i has other records in the end, ${p.rows.len()} and not ${good.rows.len()}"); w.bad.push(told_of(w, i, c)) } }
+    for i in 0..w.writers.len() { if w.writers[i].saved != w.writers[i].sent { w.bad.push("writer $i is not done") } else if (good.rows.lookup("of $i") ?? []) != bytes_of(w.writers[i].sent) && w.writers[i].sent > 0 { w.bad.push("what writer $i saved last is not there") } }
+}
+fn story(w: Ring) -> str { let n: u64 = 0; for x in w.writers { n += x.saved }; "${w.now / 1_000} s: $n saved, ${w.reads} reads, ${w.crashes} crashes, ${w.wiped} disks lost, ${w.rotted} rotten, ${w.mends} sent away, ${w.elected} leaders, ${w.copies} copies, ${w.list.len()} entries" }
+
+/// What happened, and what must not have.
+pub fn play(seed: u64, rotten: bool) -> (str, Vec<str>) {
+    let w = ring(seed)
+    let first = [as_member(i, i + 1, true) for i in 0..w.copies_wanted]
+    let d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>> = Vec.new()
+    for i in 0..w.sites.len() { d.push(shelf(i + 1, 1, Crew { all: if i < w.copies_wanted { first.clone() } else { [] } })) }
+    while w.now < 60_000 && w.bad.is_empty() { step(d, mut w) }
+    w.trouble = false
+    for j in 0..w.sites.len() { w.sites[j].side = 0 }
+    while w.now < 80_000 && w.bad.is_empty() { step(d, mut w) }
+    if rotten {
+        w.writes = false
+        for _ in 0u64..2u64 {
+            let i = roll(mut w, w.sites.len())
+            let dice = roll(mut w, 1_000)
+            if rot(d[i], dice) { w.rotted += 1 }
+            let until = w.now + 130_000
+            // Long enough for all parts to be looked at.
+            while w.now < until && w.bad.is_empty() { step(d, mut w) }
+        }
+    }
+    w.writes = false
+    let until = w.now + 30_000
+    while w.now < until && w.bad.is_empty() { step(d, mut w) }
+    if w.bad.is_empty() { same_everywhere(d, mut w) }
+    let s = story(w)
+    let bad = w.bad.clone()
+    for x in move d { std.sync.Shared.release_with(move x) { move a => let _ = std.sync.Mutex.into_inner(move a) } }
+    (s, bad)
+}
+
+/// Two groups of three that began without knowing of each other, and meet after a while. If one of them has nothing, all are one group in the end. Otherwise each keeps what it has,
+/// and only the older one goes on.
+pub fn play_two(seed: u64, kind: Apart) -> (str, Vec<str>) {
+    let w = ring(seed * 3 + 1)
+    w.sites.push(Site { id: 6 })
+    w.nodes.push(.None)
+    w.reading = false
+    w.kind = .Some(kind)
+    w.until = 10_000 + roll(mut w, 10_000)
+    let d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>> = Vec.new()
+    for i in 0u64..6u64 {
+        let side = i / 3
+        w.sites[i].group = if side == seed % 2 { 1 } else { 2 }
+        d.push(shelf(i + 1, w.sites[i].group, Crew { all: [as_member(j, j + 1, true) for j in side * 3..side * 3 + 3] }))
+    }
+    while w.now < 50_000 && w.bad.is_empty() { step(d, mut w) }
+    w.trouble = false
+    for j in 0..w.sites.len() { w.sites[j].side = 0 }
+    while w.now < 80_000 && w.bad.is_empty() { step(d, mut w) }
+    let apart = w.sites.any({ x => x.group != w.sites[0].group })
+    if kind == .Both && !apart { w.bad.push("two that have records became one") }
+    if (kind == .First || kind == .Neither) && apart { w.bad.push("two are left: ${[x.group for x in w.sites]}") }
+    let before = [plate(x).rows.len() for x in d]
+    w.writes = false
+    let until = w.now + 40_000
+    while w.now < until && w.bad.is_empty() { step(d, mut w) }
+    if w.bad.is_empty() {
+        if apart { both_kept(d, mut w, before) } else { same_everywhere(d, mut w); if kind == .First && w.sites[0].closed.len() > 0 { w.bad.push("the one with records is over") } }
+    }
+    let s = "$kind, apart until ${w.until / 1_000} s, ${w.moved} went over, ${if apart { "two" } else { "one" }} in the end; ${story(w)}"
+    let bad = w.bad.clone()
+    for x in move d { std.sync.Shared.release_with(move x) { move a => let _ = std.sync.Mutex.into_inner(move a) } }
+    (s, bad)
+}
+fn both_kept(d: Vec<std.sync.Shared<std.sync.Mutex<Shelf>>>, mut w: Ring, before: Vec<u64>) {
+    for i in 0..w.sites.len() {
+        let .Some(n) = w.nodes[i] else { w.bad.push("site $i is down"); continue }
+        let over = crew_of(n).into
+        if (over != 0) != (n.group == 2) { w.bad.push("site $i of group ${n.group} gives way to $over") }
+        if n.group == 2 && plate(d[i]).rows.len() != before[i] { w.bad.push("site $i got more") }
+        if leads(n) && state_of(n, w.now, 0).warnings.is_empty() { w.bad.push("nobody is told") }
+    }
+    for c in 0..w.writers.len() {
+        let x = w.writers[c].saved
+        if x > 0 && !d.any({ s => (plate(s).rows.lookup("of $c") ?? []) == bytes_of(x) }) { w.bad.push("what writer $c saved last is not there") }
+        if w.writers[c].saved != w.writers[c].sent { w.bad.push("writer $c is not done") }
+    }
+}

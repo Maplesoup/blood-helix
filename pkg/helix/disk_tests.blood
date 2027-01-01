@@ -1,0 +1,86 @@
+/// The file and the pretended disk are told the same things, and have to say the same.
+namespace helix
+
+fn note<T: std.Show>(r: Result<T, Broken>) -> str { match r { .Ok(x) => "$x", .Err(e) => "broken: ${e.rotten}" } }
+struct Course { dice: u64, term: u64 = 1, last: u64 = 0, first: u64 = 1, applied: u64 = 0, synced: bool = true }
+fn one_of(mut c: Course, n: u64) -> u64 { c.dice = shifted(c.dice); (c.dice >> 11) % n }
+
+/// The same steps for the same `seed`. After some it ends as in a crash, with what was not synced.
+fn walk(seed: u64, steps: u64, crashes: || -> () from {}) -> Vec<str> needs { Disk } {
+    let c = Course { dice: seed * 7_919 + 1 }
+    let out: Vec<str> = []
+    out.push(note(try Disk.founded(7, 3, Crew { all: [as_member(0, 7, true)] })))
+    out.push(note(try Disk.sync()))
+    let copies: Vec<u64> = []
+    let kept = c.clone()
+    for _ in 0..steps {
+        let k = one_of(mut c, 40)
+        let key = "k${one_of(mut c, 30)}"
+        let v: Vec<u8> = bytes_of(one_of(mut c, 5))
+        match one_of(mut c, 14) {
+            0 | 1 | 2 | 3 => {
+                let n = one_of(mut c, 4)
+                let es: Vec<Entry> = []
+                for i in 0..n { es.push(Entry { term: c.term, what: if k == 0 { .Members { crew: Crew { all: [as_member(i, 7 + i, true)], was: [k] } } } else { .Write { id: one_of(mut c, 60), ops: [.Put { key: key.clone(), value: v.clone() }, .Once { key: "o$k", value: v.clone() }] } } }) }
+                out.push(note(try Disk.append(c.last + 1, es)))
+                c.last += n
+            }
+            4 => { c.term += 1; out.push(note(try Disk.vote(c.term, k))) }
+            5 => if c.last > c.applied + 2 { c.last -= 1; out.push(note(try Disk.cut(c.last + 1))) }
+            6 | 7 => if c.applied < c.last {
+                c.applied += 1
+                out.push(match try Disk.entry(c.applied) { .Ok(e) => { let t = "$e"; if e.what is .Write { id, ops } { t.push(note(try Disk.apply(c.applied, id, if k < 5 { [.Drop { key: key.clone() }] } else { ops }))) }; t }, .Err(e) => "$e" })
+                out.push(note(try Disk.applied(c.applied)))
+            }
+            8 => if c.applied > c.first + 3 { let to = c.applied - 2; let t = try Disk.term_at(to); out.push(note(t)); if t is .Ok(term) { out.push(note(try Disk.forget(to, term))); c.first = to + 1 } }
+            9 => { out.push(note(try Disk.look(.Get { key }))); out.push(note(try Disk.look(.List { below: "o", after: "o$k", most: 5, values: true }))); out.push(note(try Disk.look(.List { below: "k", after: "", most: 50, values: false }))); out.push(note(try Disk.look(.Counts))) }
+            10 => out.push(note(try Disk.sum(k)))
+            11 => { out.push(note(try Disk.kept())); out.push(note(try Disk.members())) }
+            12 => { out.push(note(try Disk.sync())); kept = c.clone() }
+            _ => if k < 12 { crashes(); let d = c.dice; c = kept.clone(); c.dice = d }
+        }
+    }
+    // All of it goes to another one, and is the same there.
+    out.push(note(try Disk.sync()))
+    let rows: Vec<Row> = []
+    let taken: Vec<Taken> = []
+    if (try Disk.copy_open()) is .Ok(id) {
+        out.push(note(try Disk.append(c.last + 1, [Entry { term: c.term, what: .Blank }])))
+        out.push(note(try Disk.apply(c.applied, 999, [.Put { key: "late", value: [1u8] }])))
+        out.push(note(try Disk.sync()))
+        let n: u64 = 0
+        loop { let r = try Disk.copy_part(id, n); if r is .Ok((a, b, end)) { rows.append_cloned(a); taken.append_cloned(b); if end { break } } else { out.push(note(r)); break }; n += 1 }
+        Disk.copy_close(id)
+    }
+    taken.sort_by { a, b => a.id.cmp(b.id) }
+    out.push("$rows $taken")
+    out.push(note(try Disk.take_part(true, rows, taken)))
+    out.push(note(try Disk.take_end(c.applied + 100, c.term, Crew { all: [] }, true)))
+    out.push(note(try Disk.sync()))
+    out.push(note(try Disk.look(.List { below: "", after: "", most: 500, values: true })))
+    out.push(note(try Disk.kept()))
+    out
+}
+
+fn walk_in(book: std.sync.Mutex<Book>, seed: u64, steps: u64) -> Vec<str> needs { std.sys.Fs } { provide { Disk.Sqlite(book) } { walk(seed, steps, { => undo(book) }) } }
+
+test "a file keeps what the pretended disk keeps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("helix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for seed in 1u64..13u64 {
+            let s = shelf(0, 0, Crew { all: [] })
+            let other = std.sync.Shared.share(s)
+            let a: Vec<str> = []
+            provide { Disk.Memory(std.sync.Shared.share(s)) } { a = walk(seed, 400, { => crash(other) }) }
+            std.sync.Shared.release_with(move other) { move x => let _ = std.sync.Mutex.into_inner(move x) }
+            std.sync.Shared.release_with(move s) { move x => let _ = std.sync.Mutex.into_inner(move x) }
+            let path = std.test.TempDir.join(dir, "$seed.db")?
+            let book = std.sync.Mutex.new(book_open(path)?)
+            let b = walk_in(book, seed, 400)
+            book_close(std.sync.Mutex.into_inner(move book))
+            assert a.len() == b.len()
+            for i in 0..a.len() { assert a[i] == b[i] }
+        }
+    }
+}

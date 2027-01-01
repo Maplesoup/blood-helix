@@ -1,0 +1,81 @@
+/// What is kept, and what members say to each other.
+namespace helix
+
+/// Something to be done to the records. All that is written at once is done together or not at all.
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum Op {
+    /// This is the value now, whatever it was.
+    Put { key: str, value: Vec<u8> }
+    /// This is the value if there is none yet. Whoever is first counts.
+    Once { key: str, value: Vec<u8> }
+    Drop { key: str }
+}
+/// `Other`: for `Once`, there is another value already.
+@derive(bind.Pack, std.Eq, std.Show, Copy) pub enum Did { Ok, Other }
+
+/// A machine that keeps a copy. `place`: what it goes down with, such as a computer or a building, or "" if nobody said. One that does not vote is a spare, or
+/// still learns.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Member { id: u64, machine: u64, place: str, votes: bool }
+
+/// Who the members are. `was`: those who voted before, while the vote goes over from them to others: until all know of that, it takes most of both.
+/// `into`: another group that this one gives way to, so that nothing is saved here any more. `over`: it had nothing, and its members go over to that one.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Crew { all: Vec<Member>, was: Vec<u64> = [], into: u64 = 0, over: bool = false }
+
+/// What stands at one place of the list that all agree on.
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum What {
+    /// The first of a new leader, which shows it how far the others agree.
+    Blank
+    /// `id`: another one for each thing that is wanted, so that it is done once even if it comes twice.
+    Write { id: u64, ops: Vec<Op> }
+    Members { crew: Crew }
+    /// Everybody works out what a part of the records comes to at this place, and they compare.
+    Compare { part: u64 }
+}
+@derive(bind.Pack, std.Eq, std.Show) pub struct Entry { term: u64, what: What }
+
+/// `Taken`: which of what was wanted has been done, and how.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Row { key: str, value: Vec<u8> }
+@derive(bind.Pack, std.Eq, std.Show) pub struct Taken { id: u64, at: u64, did: Vec<Did> }
+
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum Say {
+    /// Wants to lead. `trial`: only asks whether it would get the vote, so that one that was cut off does not disturb those that get on well.
+    Poll { last: u64, last_term: u64, trial: bool }
+    Vote { yes: bool, trial: bool }
+    /// `entries` follow `prev`. With none it is only a sign of life.
+    More { prev: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, round: u64 }
+    /// `last`: how far it is as the leader said, or if that did not fit, how far it may be.
+    Took { fits: bool, last: u64, round: u64 }
+    /// Part `n` of all records as they were at `at`, for one that is too far behind.
+    Copy { copy: u64, n: u64, at: u64, at_term: u64, crew: Crew, rows: Vec<Row>, taken: Vec<Taken>, end: bool }
+    /// Which part it needs next.
+    Copied { copy: u64, next: u64 }
+    Sum { at: u64, part: u64, sum: Vec<u8> }
+    /// What you have is not what the others have: throw it away and join anew.
+    Mend
+    /// A machine wants to be a member. `was`: what it was before it lost what it had, or 0.
+    Join { me: Member, was: u64 }
+}
+@derive(bind.Pack, std.Eq, std.Show) pub struct Mail { from: u64, to: u64, term: u64, say: Say }
+
+/// What came of something that was wanted.
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum Reply {
+    Done { did: Vec<Did> }
+    Found { rows: Vec<Row> }
+    /// Somebody else leads, on this machine, or 0 if that is not known. It was not done.
+    Not { leader: u64 }
+    /// It may have been done, or be done yet. Ask again, with the same number.
+    Unsure
+    State { state: State }
+}
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum Look {
+    Get { key: str }
+    /// Those that begin with `below` and come after `after`, in order. `values`: with what they are, or else only the names.
+    List { below: str, after: str, most: u64, values: bool }
+    Counts
+}
+/// How things are, for people.
+@derive(bind.Pack, std.Eq, std.Show) pub struct State { leader: u64, term: u64, at: u64, records: u64, members: Vec<Member>, silent: Vec<u64>, warnings: Vec<str> }

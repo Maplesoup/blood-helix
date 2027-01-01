@@ -1,0 +1,31 @@
+namespace helix
+
+test "whatever goes wrong, what was saved is there once and everywhere" { for seed in 1u64..7u64 { let (_, bad) = play(seed, false); assert bad.is_empty() } }
+test "a record that rots is found and made good" { for seed in 1u64..3u64 { let (_, bad) = play(seed, true); assert bad.is_empty() } }
+test "nobody founds a group while one that is there has yet to open its file" {
+    let a = About { group: 0, me: Member { id: 7, machine: 2, place: "", votes: false }, base: Crew { all: [] }, sees: [] }
+    assert all_told([.Got(.Some(a.clone())), .Down])
+    assert !all_told([.Got(.Some(a.clone())), .Got(.None)])
+    assert !all_told([.Got(.Some(a)), .TooLate])
+}
+test "two groups that began apart become one if one of them has nothing, and else both keep what they have" {
+    for seed in 1u64..4u64 { for kind in [Apart.First, .Both, .Late, .Neither] { let (_, bad) = play_two(seed, kind); assert bad.is_empty() } }
+}
+test "a group that has nothing goes over whatever is under way, but for a record" {
+    for write in [false, true] {
+        let d = shelf(1, 9, Crew { all: [as_member(0, 1, true)] })
+        let over: Result<bool, Broken> = .Ok(false)
+        provide { Disk.Memory(std.sync.Shared.share(d)) } {
+            over = try {
+                let n = node_open(Rules { copies: 1 }, 0, 5)?
+                for t in 1u64..40u64 { tick(mut n, t * 100)?; settle(mut n, t * 100)? }
+                assert leads(n)
+                add(mut n, if write { .Write { id: 3, ops: [.Put { key: "a", value: [1] }] } } else { .Compare { part: 1 } }, 4_000)?
+                let _ = meet(mut n, Crew { all: [] }, [About { group: 5, me: as_member(1, 2, true), data: true, led: true }], 4_000)?
+                crew_of(n).over
+            }
+        }
+        std.sync.Shared.release_with(move d) { move a => let _ = std.sync.Mutex.into_inner(move a) }
+        assert over == .Ok(!write)
+    }
+}

@@ -1,0 +1,8 @@
+/// Keeps records on several machines so that any one of them may be lost. See `README.md`.
+Package {
+    name: "helix"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
+    deps: [Dep { name: "cells", allow_ffi: true }, Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }]
+}

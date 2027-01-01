@@ -1,0 +1,42 @@
+/// Where a member keeps what it must not forget. Nothing counts until `sync`: before that a crash may take all since the last one, but never a part of it.
+namespace helix
+
+/// `rotten`: what was read is not what was written, so that nothing in there can be trusted. Otherwise the disk may be full, or gone for a while.
+@derive(std.Eq, std.Show) pub struct Broken { why: str, rotten: bool }
+
+/// `first`: the first entry that is still there. All before it is in the records only, up to `first - 1`, which was of term `before`.
+@derive(std.Eq, std.Show) pub struct Kept { me: u64, group: u64, term: u64, vote: u64, first: u64, before: u64, last: u64, applied: u64 }
+
+pub shareable service Disk {
+    fn kept() -> Kept fails { Broken }
+    /// The members as of each entry that says so, the oldest being those of `first - 1` or before.
+    fn members() -> Vec<(u64, Crew)> fails { Broken }
+    fn founded(me: u64, group: u64, crew: Crew) fails { Broken }
+    fn vote(term: u64, whom: u64) fails { Broken }
+    fn term_at(at: u64) -> u64 fails { Broken }
+    fn entry(at: u64) -> Entry fails { Broken }
+    fn append(at: u64, entries: Vec<Entry>) fails { Broken }
+    /// Takes away `from` and all after it.
+    fn cut(from: u64) fails { Broken }
+    /// Takes away all entries up to `to`, which is of term `term`.
+    fn forget(to: u64, term: u64) fails { Broken }
+    /// Does what is wanted, unless something with that number was done before: then it says what came of that.
+    fn apply(at: u64, id: u64, ops: Vec<Op>) -> Vec<Did> fails { Broken }
+    fn applied(at: u64) fails { Broken }
+    fn look(what: Look) -> Vec<Row> fails { Broken }
+    fn sum(part: u64) -> Vec<u8> fails { Broken }
+    /// Holds on to how all is now, and gives it part by part.
+    fn copy_open() -> u64 fails { Broken }
+    fn copy_part(copy: u64, n: u64) -> (Vec<Row>, Vec<Taken>, bool) fails { Broken }
+    fn copy_close(copy: u64)
+    /// Puts parts aside, and at the end puts them in the place of what there is.
+    fn take_part(first: bool, rows: Vec<Row>, taken: Vec<Taken>) fails { Broken }
+    fn take_end(at: u64, term: u64, crew: Crew, all: bool) fails { Broken }
+    fn sync() fails { Broken }
+}
+
+/// Into how many parts records are divided to compare them.
+pub const PARTS: u64 = 64
+/// What has been done is remembered for so many entries.
+const REMEMBER: u64 = 100_000
+fn part_of(key: str) -> u64 { std.hash.blake3(std.bytes.of_str(key))[0].to_u64() % PARTS }

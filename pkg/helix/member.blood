@@ -1,0 +1,207 @@
+/// What a member does on its disk, a step at a time. Its actor, [[Records]], hands over all that has come and gets what is to be sent, so what comes together
+/// goes to the disk together.
+namespace helix
+
+/// `file`: where the copy is. `place`: what this machine goes down with, so that copies are kept apart. `copies`: how many there are to be, the same on all. `gone`: seconds
+/// after which a machine that is silent is replaced. `backup`: a folder that gets all there is once an hour, or "". `compare`: milliseconds between two looks at a part of the
+/// records, of which there are 64. `look`: for how many seconds a machine that has nothing looks for a group before it founds one with others. That is less than
+/// whoever saves something waits, so that the first thing can be said at once.
+pub struct Spec { file: str, place: str = "", copies: u64 = 3, gone: u64 = 300, backup: str = "", backup_every: u64 = 3_600, compare: u64 = 10_000, look: u64 = 3 }
+
+/// What may be wanted of whoever leads. `id`: another one for each, so that it is done once even if it comes twice.
+@derive(bind.Pack) pub enum Wish { Write { id: u64, ops: Vec<Op> }, Ask { what: Look }, How }
+/// What a member is told of.
+@derive(bind.Pack)
+pub enum Word {
+    /// `machine`: where the sender is to be found.
+    Mail { group: u64, machine: u64, mail: Mail }
+    Want { tag: u64, wish: Wish }
+    /// Who is there, as asked a moment ago.
+    Met { all: Vec<About> }
+}
+/// How a member stands. `dice`: a new random number each time. `about.me.id` is 0 while its file can not be used. `leader`: the machine of the one that leads, or 0. `fresh`: the number of a group that began now. `lonely`: it hears of nobody, or is not one of them.
+@derive(bind.Pack) pub struct Sight { about: About, copies: u64, leader: u64, leads: bool, lonely: bool, backup: bool, dice: u64, look: u64, fresh: u64 }
+@derive(bind.Pack) pub struct Out { mail: Vec<(u64, Mail)>, done: Vec<(u64, Reply)>, sight: Sight }
+
+/// The jobs of [[Records]].
+@derive(cells.Jobs)
+pub shareable service Keep {
+    fn step(machine: u64, words: Vec<Word>) -> Out
+    /// It belongs to this group from now on, unless it belongs to one.
+    fn found(machine: u64, group: u64, crew: Crew) -> bool
+    /// Puts all there is into one more file, for the day on which too many disks are lost.
+    fn backup() -> bool
+}
+
+/// The file of a member, open while it is used. In an upgrade two releases have one each for a moment, and only one of them has the file open.
+pub struct Vault { spec: Spec, seat: std.sync.Mutex<Seat> }
+linear struct Seat { life: Option<Life> = .None, used: u64 = 0, tried: u64 = 0, was: u64 = 0 }
+linear struct Life { lock: std.os.Fd, book: std.sync.Mutex<Book>, w: Ways }
+/// `me`: who it is while it belongs to nobody. `known`: on which machine each is, as it said itself last. `was`: who it was before it lost what it had.
+/// `closed`: the groups it belonged to that are over, so that those who were away hear of it.
+struct Ways { me: u64, was: u64, n: Option<Node> = .None, base: Crew = Crew { all: [] }, known: Map<u64, u64> = Map.new(), joined: u64 = 0, well: u64, data: bool = false, closed: Vec<u64> = [] }
+
+pub fn vault(move spec: Spec) -> Vault { Vault { spec, seat: std.sync.Mutex.new(Seat {}) } }
+/// Closes the file if nobody has used it for a while: its actor has gone over to another release.
+pub fn vault_tend(v: Vault) needs { std.sys.Fs, std.sys.Clock } { v.seat.with { mut x => if ms_now() - x.used > IDLE { life_end(move std.mem.replace(mut x.life, Option<Life>.None)) } } }
+pub fn vault_close(move v: Vault) needs { std.sys.Fs } { let Vault { seat, .. } = move v; let Seat { life, .. } = std.sync.Mutex.into_inner(move seat); life_end(move life) }
+fn life_end(move x: Option<Life>) needs { std.sys.Fs } { if move x is .Some(l) { let Life { lock, book, .. } = move l; book_close(std.sync.Mutex.into_inner(move book)); std.sys.Fs.close_quiet(move lock) } }
+const IDLE: u64 = 400
+
+fn ms_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000 }
+fn number() -> u64 needs { std.sys.Random } { let n: u64 = 0; for b in std.sys.Random.bytes(7) ?? [1u8, 2u8] { n = (n << 8) | b.to_u64() }; n | 1 }
+
+pub layer Keep.File(v: Vault): Keep needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn step(machine: u64, words: Vec<Word>) -> Out {
+        if move v.seat.with({ mut x => used(v.spec, mut x, .Step { machine, words: words.clone() }) }) is .Some(.Out { out }) { return move out }
+        let out = nothing(v.spec, machine)
+        // Whoever wanted something of one that can not do it asks another.
+        for y in words { if y is .Want { tag, .. } { out.done.push((tag, .Not { leader: 0 })) } }
+        out
+    }
+    fn found(machine: u64, group: u64, crew: Crew) -> bool { let _ = machine; v.seat.with { mut x => used(v.spec, mut x, .Found { group, crew: crew.clone() }) } is .Some(.Yes { yes: true }) }
+    fn backup() -> bool { backed_up(v.spec) }
+}
+fn nothing(s: Spec, machine: u64) -> Out needs { std.sys.Random } { Out { mail: [], done: [], sight: Sight { about: About { group: 0, me: Member { id: 0, machine, place: s.place.clone(), votes: false } }, copies: s.copies, leader: 0, leads: false, lonely: true, backup: false, dice: number(), look: looks(s), fresh: 0 } } }
+/// Who wants a single copy has nobody to wait for.
+fn looks(s: Spec) -> u64 { if s.copies < 2 { 0 } else { s.look } }
+
+enum Chore { Step { machine: u64, words: Vec<Word> }, Found { group: u64, crew: Crew } }
+enum Made { Out { out: Out }, Yes { yes: bool } }
+/// Does this with the file, which is opened if need be. If what is in it is not what was written, it is put aside.
+fn used(s: Spec, mut x: Seat, move c: Chore) -> Option<Made> needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now = ms_now()
+    x.used = now
+    if x.life is .None {
+        // It may be that somebody else still has it, or that the disk is full.
+        if now - x.tried < 200 { return .None }
+        x.tried = now
+        match move (try life_begin(s, x.was)) { .Ok(l) => life_end(move std.mem.replace(mut x.life, Option<Life>.Some(move l))), .Err(e) => { spoilt(s, mut x, e, 0); return .None } }
+    }
+    let made: Result<Made, Broken> = .Err(Broken { why: "it is not open", rotten: false })
+    let me: u64 = 0
+    if move std.mem.replace(mut x.life, Option<Life>.None) is .Some(l) {
+        let l = move l
+        made = try done_with(s, l.book, mut l.w, c)
+        me = if l.w.n is .Some(n) { n.me } else { 0 }
+        if made is .Ok(_) { life_end(move std.mem.replace(mut x.life, Option<Life>.Some(move l))) } else { life_end(.Some(move l)) }
+    }
+    match move made { .Ok(m) => .Some(move m), .Err(e) => { spoilt(s, mut x, e, me); .None } }
+}
+fn done_with(s: Spec, b: std.sync.Mutex<Book>, mut w: Ways, c: Chore) -> Made needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Broken } {
+    match c { .Step { machine, words } => .Out { out: stepped(s, b, mut w, machine, words)? }, .Found { group, crew } => .Yes { yes: joined(b, mut w, group, crew)? } }
+}
+fn spoilt(s: Spec, mut x: Seat, e: Broken, me: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if e.why == BUSY { return }
+    if e.why == OVER {
+        std.sys.Stdio.eprintln("helix: the group of this machine had nothing, and it goes over to another one")
+        aside(s, "over")
+        return
+    }
+    std.sys.Stdio.eprintln("helix: ${s.file}: ${e.why}")
+    if !e.rotten { return }
+    if me != 0 { x.was = me }
+    std.sys.Stdio.eprintln("helix: ${s.file} is put aside, and got anew from the others")
+    // Nobody should read it any more, but it may still be of use to find out what happened.
+    aside(s, "bad")
+}
+fn aside(s: Spec, name: str) needs { std.sys.Fs, std.sys.Clock } { let n = ms_now(); for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.rename("${s.file}$end", "${s.file}.$name-$n$end") } }
+const OVER: str = "its group is over"
+/// The groups that this machine belonged to that are over, a line each.
+fn closed_of(s: Spec) -> Vec<u64> needs { std.sys.Fs } { let t = std.sys.Fs.read_text("${s.file}.closed") catch { _ => return [] }; [std.num.parse_u64(l.clone()) ?? 0 for l in t.trim().split("\n")] }
+fn leave(s: Spec, mut w: Ways, group: u64) needs { std.sys.Fs } fails { Broken } {
+    if !w.closed.contains(group) { w.closed.push(group); let t = ""; for g in w.closed { if g != 0 { t.push("$g\n") } }; std.sys.Fs.write("${s.file}.closed", std.bytes.of_str(t)) catch { e => fail Broken { why: "$e", rotten: false } } }
+    fail Broken { why: OVER.clone(), rotten: false }
+}
+const BUSY: str = "another one uses it"
+fn life_begin(s: Spec, was: u64) -> Life needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Broken } {
+    let lock = std.sys.Fs.open("${s.file}.lock", .ReadWriteCreate) catch { e => fail Broken { why: "$e", rotten: false } }
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { std.sys.Fs.close_quiet(move lock); fail Broken { why: BUSY.clone(), rotten: false } }
+    let b = book_open(s.file) catch { e => { std.sys.Fs.close_quiet(move lock); fail e.clone() } }
+    Life { lock: move lock, book: std.sync.Mutex.new(move b), w: Ways { me: number(), was, well: ms_now(), closed: closed_of(s) } }
+}
+
+fn joined(b: std.sync.Mutex<Book>, mut w: Ways, group: u64, crew: Crew) -> bool needs { std.sys.Fs } fails { Broken } {
+    provide { Disk.Sqlite(b) } {
+        let k = Disk.kept()?
+        if k.me != 0 { return k.group == group }
+        Disk.founded(w.me, group, crew)?
+        Disk.sync()?
+        true
+    }
+}
+fn stepped(s: Spec, b: std.sync.Mutex<Book>, mut w: Ways, machine: u64, words: Vec<Word>) -> Out needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Broken } {
+    provide { Disk.Sqlite(b) } { step_of(s, mut w, machine, words)? }
+}
+fn step_of(s: Spec, mut w: Ways, machine: u64, words: Vec<Word>) -> Out needs { Disk, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Broken } {
+    let out = nothing(s, machine)
+    let now = ms_now()
+    if w.n is .None {
+        if Disk.kept()?.me == 0 {
+            out.sight.about.me.id = w.me
+            out.sight.about.closed = w.closed.clone()
+            out.sight.fresh = (now << 20) | (number() & 0xf_ffff)
+            for y in words { if y is .Want { tag, .. } { out.done.push((tag, .Not { leader: 0 })) } }
+            return out
+        }
+        let n = node_open(Rules { copies: s.copies, gone: s.gone * 1_000, compare: s.compare }, now, number())?
+        if n.first == 1 { w.base = n.members[0].1.clone() }
+        w.n = .Some(n)
+    }
+    let .Some(n) = std.mem.replace(mut w.n, Option<Node>.None) else { return out }
+    let mine = Member { id: n.me, machine, place: s.place.clone(), votes: false }
+    for y in words {
+        match y {
+            .Mail { group, machine: from, mail } => if group == n.group { w.known.insert(mail.from, from); hear(mut n, mail, now)? }
+            .Want { tag, wish: .Write { id, ops } } => want(mut n, tag, id, ops.clone())?
+            .Want { tag, wish: .Ask { what } } => ask(mut n, tag, what.clone())
+            .Want { tag, wish: .How } => if leads(n) {
+                let r = Disk.look(.Counts)?
+                let c: u64 = try { let r2 = bind.reader(r[0].value.view_of())?; bind.Pack.unpack(r[0].value.view_of(), mut r2)? } catch { _ => 0 }
+                n.done.push((tag, .State { state: state_of(n, now, c) }))
+            } else { n.done.push((tag, .Not { leader: 0 })) }
+            .Met { all } => {
+                for x in all { if x.group == n.group { w.known.insert(x.me.id, x.me.machine) } }
+                if meet(mut n, w.base, all, now)? { leave(s, mut w, n.group)? }
+            }
+        }
+    }
+    tick(mut n, now)?
+    let in_it = members_of(n).any({ m => m.id == n.me && m.machine == machine && m.place == s.place })
+    if n.leader != 0 && in_it { w.well = now }
+    let lonely = now - w.well > 2_000 || !in_it
+    if lonely && now - w.joined > 700 {
+        w.joined = now
+        let ids = [m.id for m in members_of(n)]
+        for (id, _) in w.known.entries() { if !ids.contains(id) { ids.push(id) } }
+        for id in ids { if id != n.me { n.out.push(Mail { from: n.me, to: id, term: 0, say: .Join { me: mine.clone(), was: w.was } }) } }
+        if leads(n) { join(mut n, mine, 0) }
+    }
+    settle(mut n, now)?
+    let leader = where_is(n, w.known, n.leader)
+    for m in n.out { let to = where_is(n, w.known, m.to); if to != 0 { out.mail.push((to, m.clone())) } }
+    for (t, r) in n.done { out.done.push((t, if r is .Not { .. } { .Not { leader } } else { r.clone() })) }
+    n.out = []
+    n.done = []
+    if may_go(n, now) { leave(s, mut w, n.group)? }
+    if !w.data { w.data = has_records()? }
+    if n.spoilt { let me = n.me; w.n = .Some(n); fail Broken { why: "what member $me has is not what the others have", rotten: true } }
+    out.sight = Sight { about: About { group: n.group, me: mine, base: w.base.clone(), data: w.data, led: n.leader != 0, closed: w.closed.clone() }, copies: s.copies, leader, leads: leads(n), lonely, backup: leads(n) && s.backup != "", dice: number(), look: looks(s), fresh: 0 }
+    w.n = .Some(n)
+    out
+}
+fn where_is(n: Node, known: Map<u64, u64>, id: u64) -> u64 { if known.lookup(id) is .Some(m) { m } else { machine_in(n, id) } }
+
+/// A day of them stays.
+fn backed_up(s: Spec) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = ms_now()
+    let r = try { std.sys.Fs.make_dir_all(s.backup)?; [e.name.clone() for e in std.sys.Fs.list(s.backup)? if e.name.starts_with("helix-") && e.name.ends_with(".db")] }
+    let .Ok(all) = r else { return false }
+    all.sort_by { p, q => std.Ord.cmp(p, q) }
+    if !all.is_empty() { let last = all[all.len() - 1]; if now - std.num.min(now, std.num.parse_u64(last[7u64..last.len() - 3].clone()) ?? 0) < s.backup_every * 1_000 { return true } }
+    let name = "${s.backup}/helix-$now.db"
+    if (try book_copy(s.file, "$name.part")) is .Err(_) { let _ = try std.sys.Fs.remove("$name.part"); return false }
+    if (try std.sys.Fs.rename("$name.part", name)) is .Err(_) { return false }
+    while all.len() > 23 { let x = all.remove(0) catch { _ => break }; let _ = try std.sys.Fs.remove("${s.backup}/$x") }
+    true
+}

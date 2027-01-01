@@ -1,0 +1,8 @@
+/// The command `helix`, and the program that keeps the records: `release` builds and runs that.
+Package {
+    name: "helixapp"
+    src: "."
+    version: "0.1.0"
+    entry: "helixapp.main"
+    deps: [Dep { name: "poke", caps: [.Clock, .Fs, .Scheduler] }, Dep { name: "graft" }, Dep { name: "cells", allow_ffi: true }, Dep { name: "helix", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }]
+}

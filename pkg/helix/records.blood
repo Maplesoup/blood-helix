@@ -1,0 +1,200 @@
+/// Records that are still there when a machine is not. Each machine has one actor that keeps them, [[Records]] number 1, and any of them will do:
+///
+///     // In an actor. `Got(true)`: it is saved, on most machines.
+///     ctx.ask(helix.records(ctx.me.machine()), Records.msg_put("orders/17", bytes), std.time.seconds(20), Shop.then_saved())
+///     // Only if there is none yet. `Got(false)`: somebody else was first, with something else.
+///     ctx.ask(helix.records(ctx.me.machine()), Records.msg_once("seats/12", bytes), std.time.seconds(20), Shop.then_sold())
+///     ctx.ask(helix.records(ctx.me.machine()), Records.msg_get("orders/17"), std.time.seconds(20), Shop.then_found())
+///
+/// `TooLate` and `Down` mean that nobody can tell: it may have been done, or be done a little later. All but `write` may be asked again without harm.
+namespace helix
+
+/// The one of this machine, or of another.
+pub fn records(machine: u64) -> cells.Id<Desk> { Records.at(machine, 1) }
+
+/// Runs beside the actors of a program, on every machine that is to have a copy, until the pool is over. The program's own jobs are its own business.
+///
+///     cells.system<All>(seat, 100_000u64, cells.Limits {}) { p => helix.beside(p, helix.Spec { file: "records.db" }) }
+pub fn beside<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, s: Spec)
+    needs { cells.Room, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let v = vault(s.clone())
+    kept(p, v)
+    vault_close(move v)
+}
+fn kept<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, v: Vault)
+    needs { cells.Room, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    provide { Keep.File(v) } {
+        scope {
+            let j = fork { cells.job_run_for(p, 3, Keep.job_backup(), { job => Keep.perform(job) }) }
+            let me = cells.pool_start_as(p, 1, Records.msg_start())
+            while !cells.pool_over(p) { cells.pool_send(p, me, Records.msg_open()); std.sys.Clock.sleep(std.time.millis(100)); vault_tend(v) }
+            std.tasks.Task.join_ok(move j)
+        }
+    }
+}
+
+/// Whom something is owed, and what kind of thing.
+@derive(bind.Pack) pub enum Debt { Yes(cells.Owed<bool>), Did(cells.Owed<Vec<Did>>), Value(cells.Owed<Option<Vec<u8>>>), Rows(cells.Owed<Vec<Row>>), State(cells.Owed<State>) }
+/// `since`: in which tick it came.
+@derive(bind.Pack) pub struct Asked { wish: Wish, debt: Debt, since: u64 }
+
+@derive(bind.Pack)
+pub struct Desk {
+    /// For the next step, and what came of the last one.
+    todo: Vec<Word> = [], stepping: bool = false, sight: Option<Sight> = .None
+    /// What was asked here, which of that is to be passed on now, and which at the next tick; and what others passed on to this one as it leads.
+    wants: Map<u64, Asked> = Map.new(), fresh: Vec<u64> = [], again: Vec<u64> = [], passed: Map<u64, cells.Owed<Reply>> = Map.new(), tag: u64 = 0
+    /// Who was there the last time that this one asked, how often it has, and since which tick.
+    met: Vec<About> = [], sees: Vec<u64> = [], rounds: u64 = 0, since: u64 = 0, asking: bool = false, founding: bool = false
+    ticking: bool = false, ticks: u64 = 0
+}
+
+const TICK: i64 = 20
+/// Ticks for which something is tried: half a minute.
+const TRY: u64 = 1_500
+
+@derive(cells.Actor)
+pub service Records {
+    fn start(_me: cells.Id<Desk>) -> Desk { Desk {} }
+
+    // ---- For everybody ----
+
+    /// This is the value from now on.
+    fn put(mut s: Desk, move key: str, move value: Vec<u8>, mut ctx: cells.Context<Desk>) -> cells.Later<bool> { let o: cells.Owed<bool> = ctx.owe(); wanted(mut s, .Write { id: 0, ops: [.Put { key, value }] }, .Yes(o), mut ctx); cells.owing(o) }
+    /// This is the value if there is none, and then, or if it is the same, `true`.
+    fn once(mut s: Desk, move key: str, move value: Vec<u8>, mut ctx: cells.Context<Desk>) -> cells.Later<bool> { let o: cells.Owed<bool> = ctx.owe(); wanted(mut s, .Write { id: 0, ops: [.Once { key, value }] }, .Yes(o), mut ctx); cells.owing(o) }
+    fn drop(mut s: Desk, move key: str, mut ctx: cells.Context<Desk>) -> cells.Later<bool> { let o: cells.Owed<bool> = ctx.owe(); wanted(mut s, .Write { id: 0, ops: [.Drop { key }] }, .Yes(o), mut ctx); cells.owing(o) }
+    /// All of it at the same moment, or nothing.
+    fn write(mut s: Desk, move ops: Vec<Op>, mut ctx: cells.Context<Desk>) -> cells.Later<Vec<Did>> { let o: cells.Owed<Vec<Did>> = ctx.owe(); wanted(mut s, .Write { id: 0, ops }, .Did(o), mut ctx); cells.owing(o) }
+    /// As it is now, whoever wrote it.
+    fn get(mut s: Desk, move key: str, mut ctx: cells.Context<Desk>) -> cells.Later<Option<Vec<u8>>> { let o: cells.Owed<Option<Vec<u8>>> = ctx.owe(); wanted(mut s, .Ask { what: .Get { key } }, .Value(o), mut ctx); cells.owing(o) }
+    /// Those that begin with `below` and come after `after`, in order, `most` at a time. `values`: with what they are, or else only their names.
+    fn list(mut s: Desk, move below: str, move after: str, most: u64, values: bool, mut ctx: cells.Context<Desk>) -> cells.Later<Vec<Row>> { let o: cells.Owed<Vec<Row>> = ctx.owe(); wanted(mut s, .Ask { what: .List { below, after, most, values } }, .Rows(o), mut ctx); cells.owing(o) }
+    /// Who leads, who is silent, and what is wrong.
+    fn state(mut s: Desk, mut ctx: cells.Context<Desk>) -> cells.Later<State> { let o: cells.Owed<State> = ctx.owe(); wanted(mut s, .How, .State(o), mut ctx); cells.owing(o) }
+
+    // ---- Among themselves ----
+
+    fn open(mut s: Desk, mut ctx: cells.Context<Desk>) { if !s.ticking { s.ticking = true; ctx.after(std.time.millis(TICK), Records.msg_tick()) } }
+    fn tick(mut s: Desk, mut ctx: cells.Context<Desk>) {
+        s.ticks += 1
+        ctx.after(std.time.millis(TICK), Records.msg_tick())
+        s.fresh.append_move(std.mem.take(mut s.again))
+        if s.ticks % 100 == 0 { for (tag, w) in s.wants.entries() { if s.ticks - w.since > TRY { let _ = s.wants.remove(tag) } } }
+        passed_on(mut s, mut ctx)
+        go_on(mut s, mut ctx)
+        let .Some(v) = s.sight else { return }
+        if s.ticks % 15 == 0 && !s.asking && v.about.me.id != 0 && (v.about.group == 0 || v.lonely || (v.leads && s.ticks % 150 == 0)) {
+            let others = [cells.to(records(m), Records.msg_who()) for m in ctx.machines() if m != ctx.me.machine()]
+            s.asking = true
+            ctx.ask_all(others, std.time.millis(700), Records.then_met(v.about.me.id))
+        }
+        if v.backup && s.ticks % 50 == 0 { ctx.run(Keep.job_backup(), std.time.seconds(3_600), Records.then_backed()) }
+    }
+    fn backed(_s: Desk, reply: cells.Reply<bool>) { let _ = reply }
+    fn stepped(mut s: Desk, reply: cells.Reply<Out>, mut ctx: cells.Context<Desk>) {
+        s.stepping = false
+        let .Got(o) = reply else { for (_, owed) in s.passed.entries() { ctx.pay(owed, .Unsure) }; s.passed = Map.new(); return }
+        for (to, m) in o.mail { ctx.send(records(to), Records.msg_mail(o.sight.about.group, ctx.me.machine(), m.clone())) }
+        for (tag, r) in o.done { if s.passed.remove(tag) is .Some(owed) { ctx.pay(owed, r.clone()) } }
+        // Another life: what it saw before that may be long ago.
+        if s.sight is .Some(v) { if v.about.me.id != o.sight.about.me.id { s.rounds = 0; s.met = []; s.sees = [] } }
+        // Whoever led may be stuck, or cut off, and not know it. What the new one gets twice it does once.
+        if o.sight.leader != 0 && !(s.sight is .Some(v) && v.leader == o.sight.leader) { for (tag, _) in s.wants.entries() { if !s.fresh.contains(tag) && !s.again.contains(tag) { s.fresh.push(tag) } } }
+        s.sight = .Some(o.sight.clone())
+        passed_on(mut s, mut ctx)
+        if !s.todo.is_empty() { go_on(mut s, mut ctx) }
+    }
+    fn mail(mut s: Desk, group: u64, machine: u64, move mail: Mail, mut ctx: cells.Context<Desk>) { s.todo.push(.Mail { group, machine, mail }); go_on(mut s, mut ctx) }
+    /// Another one passes on what it was asked for.
+    fn pass(mut s: Desk, move wish: Wish, mut ctx: cells.Context<Desk>) -> cells.Later<Reply> {
+        let o: cells.Owed<Reply> = ctx.owe()
+        s.tag += 1
+        s.passed.insert(s.tag, o)
+        s.todo.push(.Want { tag: s.tag, wish })
+        go_on(mut s, mut ctx)
+        cells.owing(o)
+    }
+    fn passed_back(mut s: Desk, reply: cells.Reply<Reply>, tag: u64, mut ctx: cells.Context<Desk>) {
+        let .Some(w) = s.wants.lookup(tag) else { return }
+        let answered = match reply {
+            .Got(.Done { did }) => { match w.debt { .Yes(o) => ctx.pay(o, did.is_empty() || did[0] == .Ok), .Did(o) => ctx.pay(o, did.clone()), _ => () }; true }
+            .Got(.Found { rows }) => { match w.debt { .Value(o) => ctx.pay(o, if rows.is_empty() { .None } else { .Some(rows[0].value.clone()) }), .Rows(o) => ctx.pay(o, rows.clone()), _ => () }; true }
+            .Got(.State { state }) => { if w.debt is .State(o) { ctx.pay(o, state.clone()) }; true }
+            // The next tick tries again, with the same number.
+            .Got(.Not { .. }) | .Got(.Unsure) | .TooLate | .Down => false
+        }
+        if answered { let _ = s.wants.remove(tag) } else { s.again.push(tag) }
+    }
+
+    // ---- Until it belongs to a group ----
+
+    fn who(s: Desk) -> Option<About> { if s.sight is .Some(v) { if v.about.me.id != 0 { let a = v.about.clone(); a.sees = s.sees.clone(); return .Some(a) } }; .None }
+    fn met(mut s: Desk, replies: Vec<cells.Reply<Option<About>>>, me: u64, mut ctx: cells.Context<Desk>) {
+        s.asking = false
+        let .Some(v) = s.sight else { return }
+        if v.about.me.id != me { return }
+        s.met = []
+        for r in replies { if r is .Got(.Some(a)) { s.met.push(a.clone()) } }
+        if s.rounds == 0 { s.since = s.ticks }
+        s.rounds += 1
+        if v.about.group != 0 { s.todo.push(.Met { all: s.met.clone() }); return }
+        if s.rounds < 2 || s.founding { return }
+        let mine = Member { id: me, machine: ctx.me.machine(), place: v.about.me.place.clone(), votes: true }
+        if best_group(s.met, v.about.closed) is .Some(x) { s.sees = []; found(mut s, x.group, if x.base.all.any({ m => m.id == me }) { x.base.clone() } else { Crew { all: [] } }, mut ctx); return }
+        // One that is there and has yet to open its file may have everything, and one that is on its way, too.
+        if !all_told(replies) || (s.ticks - s.since) * TICK.to_u64() < v.look * 1_000 { s.sees = []; return }
+        // It founds one once exactly as many as there are to be are there, none of them has anything, and all see the same. Whoever lost its disk never founds
+        // another one while the others can not be reached, as those that have something never count.
+        s.sees = those_seen(me, s.met, v.copies)
+        if s.sees.is_empty() || s.sees[0] != me || !s.sees.all({ id => id == me || s.met.any({ x => x.me.id == id && x.sees == s.sees }) }) { return }
+        let crew = Crew { all: [mine] }
+        for x in s.met { if s.sees.contains(x.me.id) { let m = x.me.clone(); m.votes = true; crew.all.push(m) } }
+        let group = v.fresh
+        s.founding = true
+        ctx.ask_all([cells.to(records(m.machine), Records.msg_begin(group, crew.clone())) for m in crew.all if m.id != me], std.time.seconds(2), Records.then_begun(group, crew))
+    }
+    /// Found a group of these, who have nothing yet.
+    fn begin(mut s: Desk, group: u64, move crew: Crew, mut ctx: cells.Context<Desk>) -> cells.Later<bool> {
+        let me = if s.sight is .Some(v) { if v.about.group == 0 { v.about.me.id } else { 0 } } else { 0 }
+        if me == 0 || s.sees.is_empty() || crew.all.len() != s.sees.len() || !crew.all.all({ m => s.sees.contains(m.id) }) { return cells.now(false) }
+        ctx.run(Keep.job_found(ctx.me.machine(), group, crew), std.time.seconds(10), Records.then_agreed())
+    }
+    fn agreed(_s: Desk, reply: cells.Reply<bool>) -> bool { reply is .Got(true) }
+    fn begun(mut s: Desk, replies: Vec<cells.Reply<bool>>, group: u64, move crew: Crew, mut ctx: cells.Context<Desk>) { s.founding = false; if replies.all({ r => r is .Got(true) }) { found(mut s, group, crew, mut ctx) } }
+    fn founded(mut s: Desk, reply: cells.Reply<bool>) { let _ = reply; s.founding = false }
+}
+
+fn found(mut s: Desk, group: u64, crew: Crew, mut ctx: cells.Context<Desk>) { s.founding = true; ctx.run(Keep.job_found(ctx.me.machine(), group, crew.clone()), std.time.seconds(10), Records.then_founded()) }
+/// Whether all said what they have. `Down` is a machine that keeps no records.
+fn all_told(replies: Vec<cells.Reply<Option<About>>>) -> bool { replies.all({ r => match r { .Got(.Some(_)) | .Down => true, _ => false } }) }
+/// Those that would be the first ones: as many as there are to be, by their numbers. None if there are too few.
+fn those_seen(me: u64, met: Vec<About>, copies: u64) -> Vec<u64> {
+    let there = [x.me.id for x in met]
+    there.push(me)
+    there.sort_by { p, q => p.cmp(q) }
+    if there.len() >= copies { there[0..copies].to_vec() } else { [] }
+}
+/// Has what is there done, unless that is under way: then it is next.
+fn go_on(mut s: Desk, mut ctx: cells.Context<Desk>) {
+    if s.stepping { return }
+    s.stepping = true
+    ctx.run(Keep.job_step(ctx.me.machine(), std.mem.take(mut s.todo)), std.time.seconds(60), Records.then_stepped())
+}
+fn wanted(mut s: Desk, move wish: Wish, move debt: Debt, mut ctx: cells.Context<Desk>) {
+    s.tag += 1
+    s.wants.insert(s.tag, Asked { wish, debt, since: s.ticks })
+    s.fresh.push(s.tag)
+    passed_on(mut s, mut ctx)
+}
+/// Passes on what is wanted to whoever leads, which may be this one.
+fn passed_on(mut s: Desk, mut ctx: cells.Context<Desk>) {
+    let .Some(v) = s.sight else { return }
+    if v.leader == 0 { return }
+    for tag in std.mem.take(mut s.fresh) {
+        let .Some(w) = s.wants.lookup(tag) else { continue }
+        // No two have the same number, on whichever machine, and it stays the same however often this is tried.
+        if w.wish is .Write { id: 0, ops } { w.wish = .Write { id: v.dice + tag, ops: ops.clone() }; s.wants.insert(tag, w.clone()) }
+        ctx.ask(records(v.leader), Records.msg_pass(w.wish.clone()), std.time.seconds(8), Records.then_passed_back(tag))
+    }
+}

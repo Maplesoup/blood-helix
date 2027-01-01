@@ -1,0 +1,159 @@
+/// `helix`: machines that keep records, as a program for `graft run`. By itself it is the command that talks to the machine whose folder it is called in.
+namespace helixapp
+
+@derive(cells.Kinds) pub enum All { Records(helix.Records.Msg) }
+
+/// `helix.json`, in the folder of a machine. Without a `file` it keeps nothing, and asks the others.
+@derive(std.Json) pub struct Setup { file: Option<str>, place: Option<str>, copies: Option<u64>, gone: Option<u64>, compare: Option<u64>, look: Option<u64>, backup: Option<str>, backup_every: Option<u64> }
+fn setup() -> Setup needs { std.sys.Fs } { try { std.json.decode<Setup>(std.sys.Fs.read_text("helix.json")?)? } catch { _ => Setup { file: .None, place: .None, copies: .None, gone: .None, compare: .None, look: .None, backup: .None, backup_every: .None } } }
+
+pub fn run(seat: graft.Seat) needs { cells.Host } {
+    cells.system<All>(seat, 1_000u64, cells.Limits {}) { p =>
+        let s = setup()
+        let keeps = s.file is .Some(_)
+        scope {
+            let o = fork { poke.serve(DOOR, { => cells.pool_over(p) }, { words => let t = told(p, keeps, words); poke.Said { ok: t.starts_with("0 "), text: t[2u64..t.len()].clone() } }) }
+            if s.file is .Some(file) { helix.beside(p, helix.Spec { file: file.clone(), place: s.place ?? "", copies: s.copies ?? 3, gone: s.gone ?? 300, compare: s.compare ?? 10_000, look: s.look ?? 3, backup: s.backup ?? "", backup_every: s.backup_every ?? 3_600 }) }
+            std.tasks.Task.join_ok(move o)
+        }
+    }
+}
+
+// ---- What the command wants ----
+
+const DOOR: str = ".helix"
+
+/// Asks the one of this machine, or one after another, until there is an answer or half a minute has passed.
+fn asked<R: bind.Pack>(p: cells.Pool<All>, keeps: bool, what: || -> cells.Asked<helix.Desk, R>) -> Option<R> needs { cells.Room, std.sys.Clock } {
+    let until = now_ms() + 30_000
+    let turn: u64 = 0
+    while now_ms() < until && !cells.pool_over(p) {
+        let ms = [m for m in cells.machines(p) if (m == cells.machine(p)) == keeps]
+        if ms.is_empty() { std.sys.Clock.sleep(std.time.millis(50)); continue }
+        if move cells.pool_ask(p, helix.records(ms[turn % ms.len()]), what(), std.time.seconds(10)) is .Got(x) { return .Some(move x) }
+        turn += 1
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000 }
+const NOBODY: str = "1 nobody can tell\n"
+
+/// Begins with 0 if it went well.
+fn told(p: cells.Pool<All>, keeps: bool, w: Vec<str>) -> str needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+    let (name, value) = (if w.len() > 1 { w[1].clone() } else { "" }, if w.len() > 2 { std.bytes.of_str(w[2]).view_of().to_vec() } else { [] })
+    match w[0] {
+        "put" => if asked(p, keeps, { => helix.Records.msg_put(name.clone(), value.clone()) }) is .Some(_) { "0 " } else { NOBODY.clone() }
+        "once" => match asked(p, keeps, { => helix.Records.msg_once(name.clone(), value.clone()) }) { .Some(true) => "0 ", .Some(false) => "1 there is another one already\n", .None => NOBODY.clone() }
+        "drop" => if asked(p, keeps, { => helix.Records.msg_drop(name.clone()) }) is .Some(_) { "0 " } else { NOBODY.clone() }
+        "get" => match asked(p, keeps, { => helix.Records.msg_get(name.clone()) }) { .Some(.Some(v)) => "0 ${std.text.from_utf8(v) ?? "(not text)"}\n", .Some(.None) => "1 there is none\n", .None => NOBODY.clone() }
+        "list" => match names(p, keeps, name) { .Some(all) => { let t = "0 "; for k in all { t.push("$k\n") }; t }, .None => NOBODY.clone() }
+        "state" => match asked(p, keeps, { => helix.Records.msg_state() }) {
+            .Some(s) => {
+                let t = "0 ${s.records} records, entry ${s.at}, term ${s.term}\n"
+                for m in s.members { t.push("machine ${m.machine}${if m.place == "" { "" } else { " in ${m.place}" }}${if m.id == s.leader { ", leads" } else if m.votes { "" } else { ", spare" }}${if s.silent.contains(m.id) { ", SILENT" } else { "" }}\n") }
+                for x in s.warnings { t.push("! $x\n") }
+                t
+            }
+            .None => NOBODY.clone()
+        }
+        "bench" => bench(p, keeps)
+        "hammer" => hammer(p, keeps, std.num.parse_u64(name) ?? 8, if w.len() > 2 { std.num.parse_u64(w[2].clone()) ?? 10 } else { 10 })
+        _ => "1 $USAGE"
+    }
+}
+fn names(p: cells.Pool<All>, keeps: bool, below: str) -> Option<Vec<str>> needs { cells.Room, std.sys.Clock } {
+    let out: Vec<str> = []
+    loop {
+        let after = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
+        let .Some(rows) = asked(p, keeps, { => helix.Records.msg_list(below.clone(), after.clone(), 5_000, false) }) else { return .None }
+        if rows.is_empty() { return .Some(out) }
+        for r in rows { out.push(r.key.clone()) }
+    }
+}
+
+/// How long saving and reading take, one after another.
+fn bench(p: cells.Pool<All>, keeps: bool) -> str needs { cells.Room, std.sys.Clock } {
+    let v: Vec<u8> = [7u8; 1_000].to_vec()
+    let t = std.sys.Clock.wall().ns
+    for i in 0u64..200u64 { let _ = asked(p, keeps, { => helix.Records.msg_put("bench/$i", v.clone()) }) }
+    let one = std.sys.Clock.wall().ns - t
+    let t = std.sys.Clock.wall().ns
+    for i in 0u64..200u64 { let _ = asked(p, keeps, { => helix.Records.msg_get("bench/$i") }) }
+    let read = std.sys.Clock.wall().ns - t
+    "0 a save ${one / 200_000} us, a read ${read / 200_000} us\n"
+}
+/// Many write at once, each what nobody has written yet, whatever happens to the machines. In the end all that was said to be saved has to be there.
+fn hammer(p: cells.Pool<All>, keeps: bool, writers: u64, seconds: u64) -> str needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+    let run = now_ms()
+    let until = run + seconds * 1_000
+    let ends: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for w in 0..writers {
+            ts.push(fork {
+                let (n, longest, lost): (u64, u64, u64) = (0, 0, 0)
+                while now_ms() < until {
+                    let began = now_ms()
+                    // Somebody else can not have written that: it is there if this one wrote it before.
+                    if asked(p, keeps, { => helix.Records.msg_write([.Once { key: "$run/$w/${100_000 + n}", value: std.bytes.of_str("$n").view_of().to_vec() }, .Put { key: "$run/last/$w", value: std.bytes.of_str("$n").view_of().to_vec() }]) }) is .Some(did) { if did[0] != .Ok { lost += 1 }; n += 1 }
+                    longest = std.num.max(longest, now_ms() - began)
+                }
+                ends.with { mut e => e.push((w, n, longest)); if lost > 0 { e.push((w, 999_999_999, 0)) } }
+            })
+        }
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    let all = std.sync.Mutex.into_inner(move ends)
+    let (sum, longest, missing): (u64, u64, u64) = (0, 0, 0)
+    for (w, n, l) in all {
+        sum += n
+        longest = std.num.max(longest, l)
+        let .Some(there) = names(p, keeps, "$run/$w/") else { return NOBODY.clone() }
+        // One more may have been written without anybody hearing of it.
+        if there.len() < n || there.len() > n + 1 { missing += 1 }
+        for i in 0..std.num.min(n, there.len()) { if there[i] != "$run/$w/${100_000 + i}" { missing += 1 } }
+        let .Some(last) = asked(p, keeps, { => helix.Records.msg_get("$run/last/$w") }) else { return NOBODY.clone() }
+        if last is .Some(v) { let t = std.num.parse_u64(std.text.from_utf8(v) ?? "") ?? 0; if t + 1 != n && t != n { missing += 1 } } else if n > 0 { missing += 1 }
+    }
+    "${if missing == 0 && sum > 0 { "0" } else { "1" }} $sum saved, ${sum / seconds} each second, the longest took $longest ms, $missing missing\n"
+}
+
+// ---- The command ----
+
+const USAGE: str = "in the folder of a machine that runs:
+helix put NAME VALUE | once NAME VALUE | get NAME | drop NAME | list [BEGINNING] | state
+helix bench | hammer WRITERS SECONDS
+anywhere:
+helix restore BACKUP FILE MACHINE [PLACE]      makes a new group of a backup, which begins with that machine
+helix sim FROM TO [rot | two]                  tries it with pretended machines and trouble, or with two groups that meet\n"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = [b.to_str() ?? "" for b in std.os.args_bytes()]
+    if args.is_empty() { return wrong(USAGE) }
+    if args[0] == "sim" && args.len() > 2 { return sim(args) }
+    if args[0] == "restore" {
+        if args.len() < 4 { return wrong(USAGE) }
+        let me = std.sys.Clock.wall().ns.to_u64() >> 10
+        if std.sys.Fs.exists(args[2]) ?? true { return wrong("there is such a file already\n") }
+        return match try helix.book_restore(args[1], args[2], std.num.parse_u64(args[3].clone()) ?? 1, if args.len() > 4 { args[4].clone() } else { "" }, me, me ^ 0x5bd1_e995u64) { .Ok(_) => 0, .Err(e) => wrong("${e.why}\n") }
+    }
+    let r = poke.ask(DOOR, args, 200)
+    if r.ok { said(r.text) } else { wrong(r.text) }
+}
+fn wrong(t: str) -> u8 needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(t); 1 }
+fn said(t: str) -> u8 needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(t); 0 }
+fn sim(words: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let from = std.num.parse_u64(words[1].clone()) ?? 0
+    let to = std.num.parse_u64(words[2].clone()) ?? 0
+    let bad_ones: u64 = 0
+    for seed in from..to {
+        let two = words.len() > 3 && words[3] == "two"
+        let (story, bad) = if two { helix.play_two(seed, match seed % 4 { 0 => .First, 1 => .Both, 2 => .Late, _ => .Neither }) } else { helix.play(seed, words.len() > 3) }
+        if !bad.is_empty() { bad_ones += 1 }
+        if !bad.is_empty() || seed < from + 3 { let _ = said("seed $seed: $story\n") }
+        for b in bad { let _ = said("  $b\n") }
+    }
+    let _ = said("$bad_ones of ${to - from} went wrong\n")
+    if bad_ones == 0 { 0 } else { 1 }
+}

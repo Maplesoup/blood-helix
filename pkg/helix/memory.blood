@@ -1,0 +1,97 @@
+/// A disk in memory, for tests: it can crash, which takes what was not synced, and it can rot.
+namespace helix
+
+pub struct Plate { k: Kept, log: Vec<(u64, Vec<u8>)>, base: Crew, rows: Map<str, Vec<u8>>, taken: Map<u64, (u64, Vec<Did>)>, aside: (Vec<Row>, Vec<Taken>) }
+pub struct Shelf { now: Plate, safe: Plate, copies: Map<u64, Plate>, count: u64 = 0, dirty: bool = false }
+pub fn shelf(me: u64, group: u64, crew: Crew) -> std.sync.Shared<std.sync.Mutex<Shelf>> {
+    let p = bare(me, group, crew)
+    std.sync.Shared.new(std.sync.Mutex.new(Shelf { now: p.clone(), safe: p, copies: Map.new() }))
+}
+fn bare(me: u64, group: u64, crew: Crew) -> Plate { Plate { k: Kept { me, group, term: 0, vote: 0, first: 1, before: 0, last: 0, applied: 0 }, log: [], base: crew.clone(), rows: Map.new(), taken: Map.new(), aside: ([], []) } }
+/// Another disk in its place, with nothing on it.
+pub fn empty(all: std.sync.Shared<std.sync.Mutex<Shelf>>, me: u64, group: u64) { std.sync.Shared.with(all) { a => a.with { mut x => x.now = bare(me, group, Crew { all: [] }); x.safe = bare(me, group, Crew { all: [] }); x.copies = Map.new() } } }
+pub fn crash(all: std.sync.Shared<std.sync.Mutex<Shelf>>) { std.sync.Shared.with(all) { a => a.with { mut x => x.now = x.safe.clone(); x.copies = Map.new() } } }
+/// Changes a record behind everybody's back. Says whether there was one.
+pub fn rot(all: std.sync.Shared<std.sync.Mutex<Shelf>>, dice: u64) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => let ks = [k.clone() for (k, _) in x.now.rows.entries()]; if ks.is_empty() { false } else { let k = ks[dice % ks.len()].clone(); let v: Vec<u8> = [255u8]; x.now.rows.insert(k.clone(), v.clone()); x.safe.rows.insert(k, v); true } } } }
+pub fn plate(all: std.sync.Shared<std.sync.Mutex<Shelf>>) -> Plate { std.sync.Shared.with(all) { a => a.with { mut x => x.safe.clone() } } }
+
+fn bytes_of<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
+fn entry_of(b: Vec<u8>) -> Entry fails { Broken } { try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => fail Broken { why: "an entry can not be read", rotten: true } } }
+fn none(at: u64) -> Broken { Broken { why: "entry $at is not there", rotten: true } }
+
+fn members_in(p: Plate) -> Vec<(u64, Crew)> fails { Broken } {
+    let v = [(p.k.first - 1, p.base.clone())]
+    for i in 0..p.log.len() { if entry_of(p.log[i].1)?.what is .Members { crew } { v.push((p.k.first + i, crew.clone())) } }
+    v
+}
+
+pub layer Disk.Memory(move all: std.sync.Shared<std.sync.Mutex<Shelf>>): Disk {
+    fn kept() -> Kept { std.sync.Shared.with(all) { a => a.with { mut x => x.now.k.clone() } } }
+    fn members() -> Vec<(u64, Crew)> fails { Broken } { members_in(std.sync.Shared.with(all) { a => a.with { mut x => x.now.clone() } })? }
+    fn founded(me: u64, group: u64, crew: Crew) { std.sync.Shared.with(all) { a => a.with { mut x => x.now.k.me = me; x.now.k.group = group; x.now.base = crew.clone(); x.dirty = true } } }
+    fn vote(term: u64, whom: u64) { std.sync.Shared.with(all) { a => a.with { mut x => x.now.k.term = term; x.now.k.vote = whom; x.dirty = true } } }
+    fn term_at(at: u64) -> u64 fails { Broken } { let t = std.sync.Shared.with(all) { a => a.with { mut x => if at < x.now.k.first || at > x.now.k.last { 0u64 } else { x.now.log[at - x.now.k.first].0 } } }; if t == 0 { fail none(at) }; t }
+    fn entry(at: u64) -> Entry fails { Broken } { let b = std.sync.Shared.with(all) { a => a.with { mut x => if at < x.now.k.first || at > x.now.k.last { [] } else { x.now.log[at - x.now.k.first].1.clone() } } }; if b.is_empty() { fail none(at) }; entry_of(b)? }
+    fn append(at: u64, entries: Vec<Entry>) fails { Broken } { let fits = std.sync.Shared.with(all) { a => a.with { mut x => if at != x.now.k.last + 1 { false } else { x.dirty = true; for e in entries { x.now.log.push((e.term, bytes_of(e))); x.now.k.last += 1 }; true } } }; if !fits { fail none(at) } }
+    fn cut(from: u64) { std.sync.Shared.with(all) { a => a.with { mut x => x.dirty = true; while x.now.k.last >= from { let _ = try x.now.log.pop(); x.now.k.last -= 1 } } } }
+    fn forget(to: u64, term: u64) fails { Broken } {
+        let base = Crew { all: [] }
+        for (at, m) in members_in(std.sync.Shared.with(all) { a => a.with { mut x => x.now.clone() } })? { if at <= to { base = m.clone() } }
+        std.sync.Shared.with(all) { a => a.with { mut x => x.dirty = true; let from = to + 1 - x.now.k.first; x.now.log = x.now.log[from..x.now.log.len()].to_vec(); x.now.k.first = to + 1; x.now.k.before = term; x.now.base = base.clone() } }
+    }
+    fn apply(at: u64, id: u64, ops: Vec<Op>) -> Vec<Did> {
+        std.sync.Shared.with(all) { a => a.with { mut x =>
+            x.dirty = true
+            let before = x.now.taken.lookup(id)
+            if before is .Some(t) && t.0 + REMEMBER >= at { t.1.clone() } else {
+                let did: Vec<Did> = []
+                for o in ops {
+                    did.push(match o {
+                        .Put { key, value } => { x.now.rows.insert(key.clone(), value.clone()); .Ok }
+                        .Once { key, value } => if x.now.rows.lookup(key) is .Some(v) { if v == value { .Ok } else { .Other } } else { x.now.rows.insert(key.clone(), value.clone()); .Ok }
+                        .Drop { key } => { let _ = x.now.rows.remove(key); .Ok }
+                    })
+                }
+                x.now.taken.insert(id, (at, did.clone()))
+                did
+            }
+        } }
+    }
+    fn applied(at: u64) { std.sync.Shared.with(all) { a => a.with { mut x => if x.now.k.applied != at { x.now.k.applied = at; x.dirty = true } } } }
+    fn look(what: Look) -> Vec<Row> {
+        let rows = std.sync.Shared.with(all) { a => a.with { mut x => x.now.rows.clone() } }
+        match what {
+            .Get { key } => if rows.lookup(key) is .Some(v) { [Row { key: key.clone(), value: v.clone() }] } else { [] }
+            .List { below, after, most, values } => { let v = [Row { key: k.clone(), value: if values { x.clone() } else { [] } } for (k, x) in rows.entries() if k.starts_with(below) && k > after]; v.sort_by { a, b => std.Ord.cmp(a.key, b.key) }; if v.len() > most { v[0..most].to_vec() } else { v } }
+            .Counts => [Row { key: "records", value: bytes_of(rows.len()) }]
+        }
+    }
+    fn sum(part: u64) -> Vec<u8> { let rows = std.sync.Shared.with(all) { a => a.with { mut x => x.now.rows.clone() } }; let v = [Row { key: k.clone(), value: x.clone() } for (k, x) in rows.entries() if part_of(k) == part]; v.sort_by { a, b => std.Ord.cmp(a.key, b.key) }; std.hash.blake3(bytes_of(v).view_of()).to_vec() }
+    fn copy_open() -> u64 { std.sync.Shared.with(all) { a => a.with { mut x => x.count += 1; let id = x.now.k.me * 1_000_000 + x.now.k.term * 1_000 + x.count; x.copies.insert(id, x.safe.clone()); id } } }
+    fn copy_part(copy: u64, n: u64) -> (Vec<Row>, Vec<Taken>, bool) fails { Broken } {
+        let p = std.sync.Shared.with(all) { a => a.with { mut x => x.copies.lookup(copy) } }
+        let .Some(p) = p else { fail Broken { why: "there is no such copy", rotten: false } }
+        let v = [Row { key: k.clone(), value: x.clone() } for (k, x) in p.rows.entries()]
+        v.sort_by { a, b => std.Ord.cmp(a.key, b.key) }
+        let (from, to) = (std.num.min(n * 7, v.len()), std.num.min(n * 7 + 7, v.len()))
+        let end = to == v.len()
+        (v[from..to].to_vec(), if end { [Taken { id, at: t.0, did: t.1.clone() } for (id, t) in p.taken.entries()] } else { [] }, end)
+    }
+    fn copy_close(copy: u64) { std.sync.Shared.with(all) { a => a.with { mut x => let _ = x.copies.remove(copy) } } }
+    fn take_part(first: bool, rows: Vec<Row>, taken: Vec<Taken>) { std.sync.Shared.with(all) { a => a.with { mut x => if first { x.now.aside = ([], []) }; x.now.aside.0.append_cloned(rows); x.now.aside.1.append_cloned(taken); x.dirty = true } } }
+    fn take_end(at: u64, term: u64, crew: Crew, all_new: bool) { std.sync.Shared.with(all) { a => a.with { mut x =>
+        let (rows, taken): (Map<str, Vec<u8>>, Map<u64, (u64, Vec<Did>)>) = (Map.new(), Map.new())
+        for r in x.now.aside.0 { rows.insert(r.key.clone(), r.value.clone()) }
+        for t in x.now.aside.1 { taken.insert(t.id, (t.at, t.did.clone())) }
+        x.now.rows = rows
+        x.now.taken = taken
+        x.now.aside = ([], [])
+        if all_new { x.now.log = []; x.now.k.last = at } else { x.now.log = x.now.log[at + 1 - x.now.k.first..x.now.log.len()].to_vec() }
+        x.now.k.first = at + 1
+        x.now.k.before = term
+        x.now.k.applied = at
+        x.now.base = crew.clone()
+        x.dirty = true
+    } } }
+    fn sync() { std.sync.Shared.with(all) { a => a.with { mut x => if x.dirty { x.safe = x.now.clone(); x.dirty = false } } } }
+}

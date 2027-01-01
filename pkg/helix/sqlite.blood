@@ -1,0 +1,272 @@
+/// The disk of a member: one file, which any SQLite can read. Everything since the last `sync` is one transaction, and that waits for the disk.
+namespace helix
+
+/// `facts`: what is in the table of that name. `open`: there is a transaction.
+pub struct Book { db: bsqlite.Database, path: str, open: bool = false, facts: Map<str, u64>, copies: Vec<Scan>, count: u64 = 0 }
+/// A look at everything as it was at one moment, with the part that was given last, which may be wanted once more.
+struct Scan { id: u64, db: bsqlite.Database, gen: u64, n: u64 = 0, part: (Vec<Row>, Vec<Taken>, bool), after: str = "", seen: i64 = MINUS, rows: bool = true }
+const MINUS: i64 = -9_223_372_036_854_775_807
+
+const TABLES: str = "CREATE TABLE IF NOT EXISTS facts(name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS list(at INTEGER PRIMARY KEY, term INTEGER NOT NULL, crew INTEGER NOT NULL, sum BLOB NOT NULL, entry BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS base(one INTEGER PRIMARY KEY, crew BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS records(gen INTEGER NOT NULL, key TEXT NOT NULL, part INTEGER NOT NULL, sum BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(gen, key)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS parts ON records(gen, part, key);
+CREATE TABLE IF NOT EXISTS taken(gen INTEGER NOT NULL, id INTEGER NOT NULL, at INTEGER NOT NULL, did BLOB NOT NULL, PRIMARY KEY(gen, id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS olds ON taken(gen, at);"
+/// Bytes and rows in one part of a copy.
+const COPY_BYTES: u64 = 1_048_576
+const COPY_ROWS: i64 = 500
+/// Bytes in one answer: who wants more asks for what comes after.
+const LIST_BYTES: u64 = 8_388_608
+
+fn broken(e: bsqlite.Error) -> Broken { Broken { why: "$e", rotten: e is .Corrupt || e is .InvalidHeader || e is .Truncated } }
+fn int(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+fn num(r: bsqlite.RowSet, row: u64, col: u64) -> u64 { if r.cell(row, col) is .Some(v) { if v.as_i64() is .Some(n) { return n.to_u64() } }; 0 }
+fn blob(r: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> { if r.cell(row, col) is .Some(v) { if v.as_blob() is .Some(b) { return b.to_vec() } }; [] }
+fn text(r: bsqlite.RowSet, row: u64, col: u64) -> str { if r.cell(row, col) is .Some(v) { if v.as_str() is .Some(s) { return s.clone() } }; "" }
+/// What tells whether a value is still what was written: with its name, so that one can not take the place of another.
+fn mark(name: str, value: [u8]) -> Vec<u8> { let b: Vec<u8> = std.bytes.of_str(name).view_of().to_vec(); b.push(0u8); b.append_copy(value.to_vec()); std.hash.blake3(b.view_of())[0..8].to_vec() }
+
+/// Opens the file, or makes one that is nobody's yet.
+pub fn book_open(path: str) -> Book needs { std.sys.Fs } fails { Broken } {
+    let db = bsqlite.Database.open_rw(path) catch { e => fail broken(e) }
+    let facts: Map<str, u64> = Map.new()
+    let ended = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.exec("PRAGMA synchronous=FULL")?
+        let _ = db.exec(TABLES)?
+        let r = db.query("SELECT name, value FROM facts")?
+        for i in 0..r.len() { facts.insert(text(r, i, 0), num(r, i, 1)) }
+    }
+    if ended is .Err(e) { bsqlite.Database.close(move db); fail broken(e) }
+    Book { db: move db, path: path.clone(), facts, copies: [] }
+}
+pub fn book_close(move b: Book) needs { std.sys.Fs } { let Book { db, copies, .. } = move b; for s in move copies { let Scan { db, .. } = move s; bsqlite.Database.close(move db) }; bsqlite.Database.close(move db) }
+/// Whether anybody has founded or joined anything with it.
+pub fn book_used(b: Book) -> bool { b.facts.contains("me") }
+
+fn fact(b: Book, name: str) -> u64 { b.facts.lookup(name) ?? 0 }
+fn run(mut b: Book, sql: str, p: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Broken } {
+    if !b.open { let _ = b.db.exec("BEGIN IMMEDIATE") catch { e => fail broken(e) }; b.open = true }
+    let _ = b.db.exec_params(sql, p) catch { e => fail broken(e) }
+}
+fn ask_db(mut b: Book, sql: str, p: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Broken } { b.db.query_params(sql, p) catch { e => fail broken(e) } }
+fn set_fact(mut b: Book, name: str, value: u64) needs { std.sys.Fs } fails { Broken } {
+    if b.facts.lookup(name) is .Some(v) { if v == value { return } }
+    run(mut b, "INSERT INTO facts(name, value) VALUES(?1, ?2) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [bsqlite.OwnedVal.text(name), int(value)])?
+    b.facts.insert(name.clone(), value)
+}
+fn set_base(mut b: Book, crew: Crew) needs { std.sys.Fs } fails { Broken } { run(mut b, "INSERT INTO base(one, crew) VALUES(1, ?1) ON CONFLICT(one) DO UPDATE SET crew = excluded.crew", [bsqlite.OwnedVal.blob(bytes_of(crew).view_of())])? }
+fn crews(mut b: Book) -> Vec<(u64, Crew)> needs { std.sys.Fs } fails { Broken } {
+    let base = Crew { all: [] }
+    let r = ask_db(mut b, "SELECT crew FROM base", [])?
+    if r.len() > 0 { let x = blob(r, 0, 0); base = try { let r = bind.reader(x.view_of())?; bind.Pack.unpack(x.view_of(), mut r)? } catch { _ => fail Broken { why: "who the members are can not be read", rotten: true } } }
+    let v: Vec<(u64, Crew)> = [(fact(b, "first") - 1, base)]
+    let r = ask_db(mut b, "SELECT at, entry, sum FROM list WHERE crew = 1 ORDER BY at", [])?
+    for i in 0..r.len() { if entry_checked(num(r, i, 0), blob(r, i, 1), blob(r, i, 2))?.what is .Members { crew } { v.push((num(r, i, 0), crew.clone())) } }
+    v
+}
+fn entry_checked(at: u64, b: Vec<u8>, sum: Vec<u8>) -> Entry fails { Broken } { if mark("$at", b.view_of()) != sum { fail Broken { why: "entry $at is not what was written", rotten: true } }; entry_of(b)? }
+fn row_checked(r: bsqlite.RowSet, i: u64) -> Row fails { Broken } { let (key, value) = (text(r, i, 0), blob(r, i, 1)); if mark(key, value.view_of()) != blob(r, i, 2) { fail Broken { why: "the record `$key` is not what was written", rotten: true } }; Row { key, value } }
+fn put_row(mut b: Book, gen: u64, key: str, value: Vec<u8>) needs { std.sys.Fs } fails { Broken } {
+    run(mut b, "INSERT INTO records(gen, key, part, sum, value) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(gen, key) DO UPDATE SET sum = excluded.sum, value = excluded.value",
+        [int(gen), bsqlite.OwnedVal.text(key), int(part_of(key)), bsqlite.OwnedVal.blob(mark(key, value.view_of()).view_of()), bsqlite.OwnedVal.blob(value.view_of())])?
+}
+fn did_of(b: Vec<u8>) -> Vec<Did> fails { Broken } { try { let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => fail Broken { why: "what was done can not be read", rotten: true } } }
+
+fn done_there(mut b: Book, at: u64, id: u64, ops: Vec<Op>) -> Vec<Did> needs { std.sys.Fs } fails { Broken } {
+    let gen = fact(b, "gen")
+    let r = ask_db(mut b, "SELECT did, at FROM taken WHERE gen = ?1 AND id = ?2", [int(gen), int(id)])?
+    if r.len() > 0 && num(r, 0, 1) + REMEMBER >= at { return did_of(blob(r, 0, 0))? }
+    let did: Vec<Did> = []
+    for o in ops {
+        did.push(match o {
+            .Put { key, value } => { put_row(mut b, gen, key, value)?; .Ok }
+            .Once { key, value } => {
+                let r = ask_db(mut b, "SELECT key, value, sum FROM records WHERE gen = ?1 AND key = ?2", [int(gen), bsqlite.OwnedVal.text(key)])?
+                if r.len() == 0 { put_row(mut b, gen, key, value)?; .Ok } else if row_checked(r, 0)?.value == value { .Ok } else { .Other }
+            }
+            .Drop { key } => { run(mut b, "DELETE FROM records WHERE gen = ?1 AND key = ?2", [int(gen), bsqlite.OwnedVal.text(key)])?; .Ok }
+        })
+    }
+    run(mut b, "INSERT INTO taken(gen, id, at, did) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(gen, id) DO UPDATE SET at = excluded.at, did = excluded.did", [int(gen), int(id), int(at), bsqlite.OwnedVal.blob(bytes_of(did).view_of())])?
+    did
+}
+fn looked_up(mut b: Book, what: Look) -> Vec<Row> needs { std.sys.Fs } fails { Broken } {
+    let gen = fact(b, "gen")
+    match what {
+        .Get { key } => { let r = ask_db(mut b, "SELECT key, value, sum FROM records WHERE gen = ?1 AND key = ?2", [int(gen), bsqlite.OwnedVal.text(key)])?; if r.len() == 0 { [] } else { [row_checked(r, 0)?] } }
+        .List { below, after, most, values } => {
+            let (out, size): (Vec<Row>, u64) = ([], 0)
+            let r = ask_db(mut b, if values { "SELECT key, value, sum FROM records WHERE gen = ?1 AND key >= ?2 AND key > ?3 ORDER BY key LIMIT ?4" } else { "SELECT key FROM records WHERE gen = ?1 AND key >= ?2 AND key > ?3 ORDER BY key LIMIT ?4" }, [int(gen), bsqlite.OwnedVal.text(below), bsqlite.OwnedVal.text(after), int(most)])?
+            for i in 0..r.len() { let key = text(r, i, 0); if !key.starts_with(below) || size > LIST_BYTES { break }; let x = if values { row_checked(r, i)? } else { Row { key, value: [] } }; size += x.key.len + x.value.len(); out.push(x) }
+            out
+        }
+        .Counts => { let r = ask_db(mut b, "SELECT count(*) FROM records WHERE gen = ?1", [int(gen)])?; [Row { key: "records", value: bytes_of(num(r, 0, 0)) }] }
+    }
+}
+fn summed(mut b: Book, part: u64) -> Vec<u8> needs { std.sys.Fs } fails { Broken } {
+    let gen = fact(b, "gen")
+    let r = ask_db(mut b, "SELECT key, value, sum FROM records WHERE gen = ?1 AND part = ?2 ORDER BY key", [int(gen), int(part)])?
+    let v = [row_checked(r, i)? for i in 0..r.len()]
+    std.hash.blake3(bytes_of(v).view_of()).to_vec()
+}
+fn scan_open(mut b: Book) -> u64 needs { std.sys.Fs } fails { Broken } {
+    let db = bsqlite.Database.open(b.path) catch { e => fail broken(e) }
+    let gen: u64 = 0
+    // From the first look on it is held as it is.
+    let ended = try { let _ = db.exec("BEGIN")?; let r = db.query("SELECT value FROM facts WHERE name = 'gen'")?; if r.len() > 0 { gen = num(r, 0, 0) } }
+    if ended is .Err(e) { bsqlite.Database.close(move db); fail broken(e) }
+    b.count += 1
+    let id = (fact(b, "me") << 20) + (fact(b, "term") << 10) + b.count
+    b.copies.push(Scan { id, db: move db, gen, part: ([], [], false) })
+    id
+}
+fn scan_part(mut b: Book, copy: u64, n: u64) -> (Vec<Row>, Vec<Taken>, bool) needs { std.sys.Fs } fails { Broken } {
+    for i in 0..b.copies.len() {
+        if b.copies[i].id != copy { continue }
+        if n == 0 { b.copies[i].n = 0; b.copies[i].after = ""; b.copies[i].seen = MINUS; b.copies[i].rows = true }
+        if n + 1 == b.copies[i].n { return b.copies[i].part.clone() }
+        if n != b.copies[i].n { fail Broken { why: "part $n of a copy is not to be had any more", rotten: false } }
+        let gen = b.copies[i].gen
+        let (rows, taken, end): (Vec<Row>, Vec<Taken>, bool) = ([], [], false)
+        if b.copies[i].rows {
+            let after = b.copies[i].after.clone()
+            let r = b.copies[i].db.query_params("SELECT key, value, sum FROM records WHERE gen = ?1 AND key > ?2 ORDER BY key LIMIT ?3", [int(gen), bsqlite.OwnedVal.text(after), .Int(COPY_ROWS)]) catch { e => fail broken(e) }
+            let size: u64 = 0
+            for j in 0..r.len() { let x = row_checked(r, j)?; size += x.key.len + x.value.len(); b.copies[i].after = x.key.clone(); rows.push(x); if size > COPY_BYTES { break } }
+            if rows.is_empty() { b.copies[i].rows = false }
+        }
+        if !b.copies[i].rows {
+            let seen = b.copies[i].seen
+            let r = b.copies[i].db.query_params("SELECT id, at, did FROM taken WHERE gen = ?1 AND id > ?2 ORDER BY id LIMIT 5000", [int(gen), .Int(seen)]) catch { e => fail broken(e) }
+            for j in 0..r.len() { b.copies[i].seen = num(r, j, 0).to_i64(); taken.push(Taken { id: num(r, j, 0), at: num(r, j, 1), did: did_of(blob(r, j, 2))? }) }
+            end = taken.is_empty()
+        }
+        b.copies[i].n = n + 1
+        b.copies[i].part = (rows, taken, end)
+        return b.copies[i].part.clone()
+    }
+    fail Broken { why: "there is no such copy", rotten: false }
+}
+fn scan_close(mut b: Book, copy: u64) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < b.copies.len() { if b.copies[i].id != copy { i += 1; continue }; let Scan { db, .. } = b.copies.swap_remove(i) catch { _ => return }; bsqlite.Database.close(move db) }
+}
+fn part_taken(mut b: Book, first: bool, rows: Vec<Row>, taken: Vec<Taken>) needs { std.sys.Fs } fails { Broken } {
+    let gen = fact(b, "gen")
+    if first { run(mut b, "DELETE FROM records WHERE gen <> ?1", [int(gen)])?; run(mut b, "DELETE FROM taken WHERE gen <> ?1", [int(gen)])? }
+    for r in rows { put_row(mut b, gen + 1, r.key, r.value)? }
+    for t in taken { run(mut b, "INSERT OR REPLACE INTO taken(gen, id, at, did) VALUES(?1, ?2, ?3, ?4)", [int(gen + 1), int(t.id), int(t.at), bsqlite.OwnedVal.blob(bytes_of(t.did).view_of())])? }
+}
+fn all_taken(mut b: Book, at: u64, term: u64, crew: Crew, all: bool) needs { std.sys.Fs } fails { Broken } {
+    let gen = fact(b, "gen") + 1
+    set_fact(mut b, "gen", gen)?
+    run(mut b, "DELETE FROM records WHERE gen <> ?1", [int(gen)])?
+    run(mut b, "DELETE FROM taken WHERE gen <> ?1", [int(gen)])?
+    if all { run(mut b, "DELETE FROM list", [])?; set_fact(mut b, "last", at)? } else { run(mut b, "DELETE FROM list WHERE at <= ?1", [int(at)])? }
+    set_fact(mut b, "first", at + 1)?
+    set_fact(mut b, "before", term)?
+    set_fact(mut b, "applied", at)?
+    set_base(mut b, crew)?
+}
+
+pub layer Disk.Sqlite(book: std.sync.Mutex<Book>): Disk needs { std.sys.Fs } {
+    fn kept() -> Kept { book.with { mut b => Kept { me: fact(b, "me"), group: fact(b, "group"), term: fact(b, "term"), vote: fact(b, "vote"), first: std.num.max(fact(b, "first"), 1), before: fact(b, "before"), last: fact(b, "last"), applied: fact(b, "applied") } } }
+    fn members() -> Vec<(u64, Crew)> fails { Broken } { book.with { mut b => crews(mut b)? } }
+    fn founded(me: u64, group: u64, crew: Crew) fails { Broken } { book.with { mut b => set_fact(mut b, "me", me)?; set_fact(mut b, "group", group)?; set_fact(mut b, "first", 1)?; set_fact(mut b, "gen", 1)?; set_base(mut b, crew)? } }
+    fn vote(term: u64, whom: u64) fails { Broken } { book.with { mut b => set_fact(mut b, "term", term)?; set_fact(mut b, "vote", whom)? } }
+    fn term_at(at: u64) -> u64 fails { Broken } { let r = book.with { mut b => ask_db(mut b, "SELECT term FROM list WHERE at = ?1", [int(at)])? }; if r.len() == 0 { fail none(at) }; num(r, 0, 0) }
+    fn entry(at: u64) -> Entry fails { Broken } { let r = book.with { mut b => ask_db(mut b, "SELECT entry, sum FROM list WHERE at = ?1", [int(at)])? }; if r.len() == 0 { fail none(at) }; entry_checked(at, blob(r, 0, 0), blob(r, 0, 1))? }
+    fn append(at: u64, entries: Vec<Entry>) fails { Broken } {
+        book.with { mut b =>
+            if fact(b, "last") + 1 != at { fail none(at) }
+            let i = at
+            for e in entries {
+                let x = bytes_of(e)
+                run(mut b, "INSERT INTO list(at, term, crew, sum, entry) VALUES(?1, ?2, ?3, ?4, ?5)", [int(i), int(e.term), int(if e.what is .Members { .. } { 1 } else { 0 }), bsqlite.OwnedVal.blob(mark("$i", x.view_of()).view_of()), bsqlite.OwnedVal.blob(x.view_of())])?
+                i += 1
+            }
+            set_fact(mut b, "last", i - 1)?
+        }
+    }
+    fn cut(from: u64) fails { Broken } { book.with { mut b => run(mut b, "DELETE FROM list WHERE at >= ?1", [int(from)])?; set_fact(mut b, "last", from - 1)? } }
+    fn forget(to: u64, term: u64) fails { Broken } {
+        book.with { mut b =>
+            let base = Crew { all: [] }
+            for (at, c) in crews(mut b)? { if at <= to { base = c.clone() } }
+            set_base(mut b, base)?
+            run(mut b, "DELETE FROM list WHERE at <= ?1", [int(to)])?
+            set_fact(mut b, "first", to + 1)?
+            set_fact(mut b, "before", term)?
+            // Those that do not count any more: see `done_there`.
+            if to > REMEMBER { run(mut b, "DELETE FROM taken WHERE gen = ?1 AND at < ?2", [int(fact(b, "gen")), int(to - REMEMBER)])? }
+        }
+    }
+    fn apply(at: u64, id: u64, ops: Vec<Op>) -> Vec<Did> fails { Broken } { book.with { mut b => done_there(mut b, at, id, ops)? } }
+    fn applied(at: u64) fails { Broken } { book.with { mut b => set_fact(mut b, "applied", at)? } }
+    fn look(what: Look) -> Vec<Row> fails { Broken } { book.with { mut b => looked_up(mut b, what)? } }
+    fn sum(part: u64) -> Vec<u8> fails { Broken } { book.with { mut b => summed(mut b, part)? } }
+    fn copy_open() -> u64 fails { Broken } { book.with { mut b => scan_open(mut b)? } }
+    fn copy_part(copy: u64, n: u64) -> (Vec<Row>, Vec<Taken>, bool) fails { Broken } { book.with { mut b => scan_part(mut b, copy, n)? } }
+    fn copy_close(copy: u64) { book.with { mut b => scan_close(mut b, copy) } }
+    fn take_part(first: bool, rows: Vec<Row>, taken: Vec<Taken>) fails { Broken } { book.with { mut b => part_taken(mut b, first, rows, taken)? } }
+    fn take_end(at: u64, term: u64, crew: Crew, all: bool) fails { Broken } { book.with { mut b => all_taken(mut b, at, term, crew, all)? } }
+    fn sync() fails { Broken } { book.with { mut b => if b.open { let _ = b.db.exec("COMMIT") catch { e => fail broken(e) }; b.open = false } } }
+}
+/// What was not synced is gone, as after a crash.
+fn undo(book: std.sync.Mutex<Book>) needs { std.sys.Fs } { book.with { mut b => if b.open { let _ = try b.db.exec("ROLLBACK"); b.open = false }; b.facts = Map.new(); if (try b.db.query("SELECT name, value FROM facts")) is .Ok(r) { for i in 0..r.len() { b.facts.insert(text(r, i, 0), num(r, i, 1)) } } } }
+/// Puts all that is in the file `from`, as it is at one moment, into another. Whoever writes to it meanwhile does not wait.
+pub fn book_copy(from: str, to: str) needs { std.sys.Fs } fails { Broken } {
+    let a = bsqlite.Database.open(from) catch { e => fail broken(e) }
+    let b = book_open(to) catch { e => { bsqlite.Database.close(move a); fail e.clone() } }
+    let ended: Result<(), Broken> = try {
+        let _ = a.exec("BEGIN") catch { e => fail broken(e) }
+        let gen: u64 = 0
+        let r = a.query("SELECT name, value FROM facts") catch { e => fail broken(e) }
+        for i in 0..r.len() { set_fact(mut b, text(r, i, 0), num(r, i, 1))?; if text(r, i, 0) == "gen" { gen = num(r, i, 1) } }
+        let r = a.query("SELECT crew FROM base") catch { e => fail broken(e) }
+        for i in 0..r.len() { run(mut b, "INSERT INTO base(one, crew) VALUES(1, ?1)", [bsqlite.OwnedVal.blob(blob(r, i, 0).view_of())])? }
+        let after = MINUS
+        loop {
+            let r = a.query_params("SELECT at, term, crew, sum, entry FROM list WHERE at > ?1 ORDER BY at LIMIT 500", [.Int(after)]) catch { e => fail broken(e) }
+            if r.len() == 0 { break }
+            for i in 0..r.len() { after = num(r, i, 0).to_i64(); run(mut b, "INSERT INTO list(at, term, crew, sum, entry) VALUES(?1, ?2, ?3, ?4, ?5)", [.Int(after), int(num(r, i, 1)), int(num(r, i, 2)), bsqlite.OwnedVal.blob(blob(r, i, 3).view_of()), bsqlite.OwnedVal.blob(blob(r, i, 4).view_of())])? }
+        }
+        let key = ""
+        loop {
+            let r = a.query_params("SELECT key, value, sum FROM records WHERE gen = ?1 AND key > ?2 ORDER BY key LIMIT 200", [int(gen), bsqlite.OwnedVal.text(key)]) catch { e => fail broken(e) }
+            if r.len() == 0 { break }
+            for i in 0..r.len() { let x = row_checked(r, i)?; put_row(mut b, gen, x.key, x.value)?; key = x.key.clone() }
+        }
+        let id = MINUS
+        loop {
+            let r = a.query_params("SELECT id, at, did FROM taken WHERE gen = ?1 AND id > ?2 ORDER BY id LIMIT 1000", [int(gen), .Int(id)]) catch { e => fail broken(e) }
+            if r.len() == 0 { break }
+            for i in 0..r.len() { id = num(r, i, 0).to_i64(); run(mut b, "INSERT INTO taken(gen, id, at, did) VALUES(?1, ?2, ?3, ?4)", [int(gen), .Int(id), int(num(r, i, 1)), bsqlite.OwnedVal.blob(blob(r, i, 2).view_of())])? }
+        }
+        if b.open { let _ = b.db.exec("COMMIT") catch { e => fail broken(e) }; b.open = false }
+    }
+    bsqlite.Database.close(move a)
+    book_close(move b)
+    ended?
+}
+/// Makes a new group of what is in a backup, which begins with this machine alone. The others join it if they have nothing.
+pub fn book_restore(backup: str, file: str, machine: u64, place: str, me: u64, group: u64) needs { std.sys.Fs } fails { Broken } {
+    book_copy(backup, file)?
+    let b = book_open(file)?
+    let ended: Result<(), Broken> = try {
+        let at = fact(b, "applied")
+        let term = if at + 1 == std.num.max(fact(b, "first"), 1) { fact(b, "before") } else { let r = ask_db(mut b, "SELECT term FROM list WHERE at = ?1", [int(at)])?; num(r, 0, 0) }
+        run(mut b, "DELETE FROM list", [])?
+        // As old as what is in it, so that it counts as older than one that was founded since.
+        let group = (fact(b, "group") >> 20 << 20) | (group & 0xf_ffff)
+        for (k, v) in [("me", me), ("group", group), ("vote", 0u64), ("first", at + 1), ("before", term), ("last", at)] { set_fact(mut b, k, v)? }
+        set_base(mut b, Crew { all: [Member { id: me, machine, place: place.clone(), votes: true }] })?
+        let _ = b.db.exec("COMMIT") catch { e => fail broken(e) }
+        b.open = false
+    }
+    book_close(move b)
+    ended?
+}

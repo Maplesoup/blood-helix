@@ -1,0 +1,86 @@
+/// The records for jobs, and for whatever else is not an actor. An actor asks [[records]].
+///
+///     let l = helix.line()
+///     provide { helix.Quorum.On(l) } { .. helix.Quorum.write([..]) .. }     // while `helix.line_run(p, l)` runs beside it
+///     helix.line_drop(move l)
+namespace helix
+
+/// `.None`: nobody can tell, see `TooLate` in [[Records]].
+pub shareable service Quorum {
+    fn write(ops: Vec<Op>) -> Option<Vec<Did>>
+    fn look(what: Look) -> Option<Vec<Row>>
+}
+/// As many may ask at a time as there are `ends`.
+pub struct Line { asks: std.sync.Channel<(u64, Wish)>, free: std.sync.Channel<u64>, ends: Vec<std.sync.Channel<Option<Reply>>> }
+const AT_ONCE: u64 = 16
+pub fn line() -> Line {
+    let l = Line { asks: std.sync.Channel.new(0), free: std.sync.Channel.new(0), ends: [std.sync.Channel.new(0) for _ in 0u64..AT_ONCE] }
+    for i in 0..AT_ONCE { let _ = l.free.try_send(i) }
+    l
+}
+pub fn line_drop(move l: Line) { let Line { asks, free, ends } = move l; std.sync.Channel.release(move asks); std.sync.Channel.release(move free); for e in move ends { std.sync.Channel.release(move e) } }
+fn Line.asked(l: Line, w: Wish) -> Option<Reply> {
+    let i = l.free.recv() catch { _ => return .None }
+    if l.asks.try_send((i, w.clone())) is .Err(_) { let _ = l.free.try_send(i); return .None }
+    let r: Option<Reply> = l.ends[i].recv() catch { _ => return .None }
+    let _ = l.free.try_send(i)
+    r
+}
+pub layer Quorum.On(l: Line): Quorum {
+    fn write(ops: Vec<Op>) -> Option<Vec<Did>> { if l.asked(.Write { id: 0, ops: ops.clone() }) is .Some(.Done { did }) { .Some(did.clone()) } else { .None } }
+    fn look(what: Look) -> Option<Vec<Row>> { if l.asked(.Ask { what: what.clone() }) is .Some(.Found { rows }) { .Some(rows.clone()) } else { .None } }
+}
+/// Carries what is asked to the one of this machine, until the pool is over.
+pub fn line_run<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, l: Line) needs { cells.Room, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for _ in 0..AT_ONCE {
+            ts.push(fork {
+                loop {
+                    let (i, w) = l.asks.recv() catch { _ => break }
+                    let _ = l.ends[i].try_send(match w {
+                        .Write { ops, .. } => match cells.pool_ask(p, records(cells.machine(p)), Records.msg_write(ops.clone()), std.time.seconds(9)) { .Got(did) => .Some(.Done { did: did.clone() }), _ => .None }
+                        .Ask { what: .List { below, after, most, values } } => match cells.pool_ask(p, records(cells.machine(p)), Records.msg_list(below.clone(), after.clone(), most, values), std.time.seconds(9)) { .Got(rows) => .Some(.Found { rows: rows.clone() }), _ => .None }
+                        .Ask { what: .Get { key } } => match cells.pool_ask(p, records(cells.machine(p)), Records.msg_get(key.clone()), std.time.seconds(9)) { .Got(v) => .Some(.Found { rows: if v is .Some(x) { [Row { key: key.clone(), value: x.clone() }] } else { [] } }), _ => .None }
+                        _ => .None
+                    })
+                }
+            })
+        }
+        while !cells.pool_over(p) { std.sys.Clock.sleep(std.time.millis(50)) }
+        l.asks.close()
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    // Nobody waits for an answer that will never come.
+    for e in l.ends { e.close() }
+}
+
+/// One machine that never fails and saves nothing, for tests.
+pub layer Quorum.Pretend(move all: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>): Quorum {
+    fn write(ops: Vec<Op>) -> Option<Vec<Did>> {
+        std.sync.Shared.with(all) { a => a.with { mut m =>
+            let out: Vec<Did> = []
+            for o in ops { out.push(match o {
+                .Put { key, value } => { m.insert(key.clone(), value.clone()); .Ok }
+                .Once { key, value } => if m.lookup(key) is .Some(v) { if v == value { Did.Ok } else { .Other } } else { m.insert(key.clone(), value.clone()); .Ok }
+                .Drop { key } => { let _ = m.remove(key); .Ok }
+            }) }
+            .Some(out)
+        } }
+    }
+    fn look(what: Look) -> Option<Vec<Row>> {
+        std.sync.Shared.with(all) { a => a.with { mut m =>
+            let out: Vec<Row> = []
+            match what {
+                .Get { key } => if m.lookup(key) is .Some(v) { out.push(Row { key: key.clone(), value: v.clone() }) }
+                .List { below, after, most, values } => {
+                    for (k, v) in m.entries() { if k.starts_with(below) && std.Ord.cmp(k, after) == .Greater { out.push(Row { key: k.clone(), value: if values { v.clone() } else { [] } }) } }
+                    out.sort_by { a, b => std.Ord.cmp(a.key, b.key) }
+                    if out.len() > most { out = out[0..most].to_vec() }
+                }
+                .Counts => ()
+            }
+            .Some(out)
+        } }
+    }
+}

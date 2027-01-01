@@ -1,0 +1,361 @@
+/// Raft, as in "In Search of an Understandable Consensus Algorithm" (Ongaro and Ousterhout): one leads, everybody has the same list, and what most have on
+/// their disks counts. With a trial before each vote, members that change one at a time, and reads that make sure that it still leads.
+///
+/// Nothing here waits, looks at a clock or knows of a network: it is told what came and what time it is, and `out` and `done` say what is to be sent.
+/// They may only be looked at after `Disk.sync`, which `settle` does: so nobody hears of anything that is not on the disk.
+namespace helix
+
+/// Milliseconds: between signs of life, and until one that hears none wants to lead, up to twice as long.
+pub const BEAT: u64 = 100
+pub const PATIENCE: u64 = 1_000
+/// Bytes of entries in one message, and how many entries may be on their way to one member.
+const LOAD: u64 = 1_048_576
+const AHEAD: u64 = 4_096
+/// How far behind one may be to count as up to date.
+const NEAR: u64 = 200
+
+/// `copies`: how many vote. `gone`: milliseconds after which one that is silent is replaced, if there is a spare.
+/// `stay`: how many entries are kept after they have been done, for those that are a little behind. `compare`: milliseconds between two looks at a part of the records.
+pub struct Rules { copies: u64 = 3, gone: u64 = 300_000, stay: u64 = 2_000, compare: u64 = 10_000 }
+
+pub enum Role { Follows, Tries, Stands, Leads }
+struct Peer { id: u64, next: u64, has: u64 = 0, heard: u64, sent: u64 = 0, round: u64 = 0, copy: Option<Copying> = .None }
+struct Copying { copy: u64, n: u64 = 0, at: u64, at_term: u64, crew: Crew, sent: u64 = 0 }
+struct Want { tag: u64, at: u64, term: u64 }
+struct Glance { tag: u64, what: Look, round: u64, at: u64 }
+struct Comparing { at: u64, part: u64, since: u64, sums: Vec<(u64, Vec<u8>)> = [] }
+
+pub struct Node {
+    me: u64, group: u64, rules: Rules
+    term: u64, vote: u64, first: u64, before: u64, last: u64, last_term: u64, commit: u64, applied: u64
+    /// The last one counts, even before it is agreed on.
+    members: Vec<(u64, Crew)>
+    role: Role = .Follows, leader: u64 = 0, heard: u64 = 0, due: u64, dice: u64
+    yes: Vec<u64> = [], peers: Vec<Peer> = [], round: u64 = 0, beat: u64 = 0, began: u64 = 0
+    wants: Vec<Want> = [], glances: Vec<Glance> = [], joins: Vec<(Member, u64)> = [], left: Vec<u64> = [], lost: Vec<u64> = []
+    governed: u64 = 0, compared: u64 = 0, part: u64 = 0, comparing: Option<Comparing> = .None, mended: u64 = 0
+    /// The copy that comes in, and which part of it is next.
+    taking: (u64, u64)
+    /// What it has was found to be wrong.
+    spoilt: bool = false
+    /// Since when its group is over, or 0. And the machines of another group that has records, too.
+    over: u64 = 0, twins: Vec<u64> = []
+    out: Vec<Mail> = [], done: Vec<(u64, Reply)> = []
+}
+
+pub fn node_open(move rules: Rules, now: u64, seed: u64) -> Node needs { Disk } fails { Broken } {
+    let k = Disk.kept()?
+    let n = Node { me: k.me, group: k.group, rules: move rules, term: k.term, vote: k.vote, first: k.first, before: k.before, last: k.last, last_term: 0, commit: k.applied, applied: k.applied, members: Disk.members()?, due: 0, dice: seed | 1, taking: (0, 0) }
+    n.last_term = term_at(n, n.last)?
+    rest(mut n, now)
+    n
+}
+fn shifted(x: u64) -> u64 { let y = x ^ (x << 13); y = y ^ (y >> 7); y ^ (y << 17) }
+fn rest(mut n: Node, now: u64) { n.dice = shifted(n.dice); n.due = now + PATIENCE + n.dice % PATIENCE }
+pub fn members_of(n: Node) -> Vec<Member> { if n.members.is_empty() { [] } else { n.members[n.members.len() - 1].1.all.clone() } }
+fn votes_in(n: Node) -> Vec<u64> { if n.members.is_empty() { [] } else { [m.id for m in n.members[n.members.len() - 1].1.all if m.votes] } }
+fn before_in(n: Node) -> Vec<u64> { if n.members.is_empty() { [] } else { n.members[n.members.len() - 1].1.was.clone() } }
+fn crew_of(n: Node) -> Crew { if n.members.is_empty() { Crew { all: [] } } else { n.members[n.members.len() - 1].1.clone() } }
+/// Whether these are most, of those before, too, while the vote goes over.
+fn enough(n: Node, these: Vec<u64>) -> bool { let was = before_in(n); most_of(votes_in(n), these) && (was.is_empty() || most_of(was, these)) }
+fn most_of(v: Vec<u64>, these: Vec<u64>) -> bool { [x for x in v if these.contains(x)].len() >= most(v.len()) }
+fn may_vote(n: Node, id: u64) -> bool { votes_in(n).contains(id) || before_in(n).contains(id) }
+fn all_votes(n: Node) -> Vec<u64> { let v = votes_in(n); for x in before_in(n) { if !v.contains(x) { v.push(x) } }; v }
+pub fn leads(n: Node) -> bool { n.role is .Leads }
+fn most(of: u64) -> u64 { of / 2 + 1 }
+fn term_at(n: Node, at: u64) -> u64 needs { Disk } fails { Broken } { if at == n.first - 1 { n.before } else if at == n.last && n.last_term != 0 { n.last_term } else { Disk.term_at(at)? } }
+fn say(mut n: Node, to: u64, move s: Say) { n.out.push(Mail { from: n.me, to, term: n.term, say: move s }) }
+
+/// To be called after whatever was told, and before `out` and `done` are looked at.
+pub fn settle(mut n: Node, now: u64) needs { Disk } fails { Broken } {
+    if n.role is .Leads {
+        if n.glances.any({ g => g.round == 0 }) { n.round += 1; for i in 0..n.glances.len() { if n.glances[i].round == 0 { n.glances[i].round = n.round; n.glances[i].at = n.commit } }; n.beat = 0 }
+        let beat = now - n.beat >= BEAT
+        if beat { n.beat = now }
+        for i in 0..n.peers.len() { feed(mut n, i, now, beat)? }
+        agree(mut n, now)?
+    }
+    carry_out(mut n, now)?
+    glance(mut n)?
+    for c in n.left { Disk.copy_close(c) }
+    n.left = []
+    Disk.sync()?
+}
+
+/// Time goes by. One that has no vote never stands, so it has to see by itself that it was left behind.
+pub fn tick(mut n: Node, now: u64) needs { Disk } fails { Broken } {
+    if n.role is .Leads {
+        let near = [p.id for p in n.peers if now - p.heard < 2 * PATIENCE]
+        near.push(n.me)
+        if !enough(n, near) { follow(mut n, n.term, 0, now)?; return }
+        govern(mut n, now)?
+    } else if now >= n.due && may_vote(n, n.me) { stand(mut n, true, now)? } else if n.leader != 0 && now - n.heard > 3 * PATIENCE { n.leader = 0 }
+}
+/// Asks for votes, or whether it would get them.
+fn stand(mut n: Node, trial: bool, now: u64) needs { Disk } fails { Broken } {
+    n.leader = 0
+    n.yes = [n.me]
+    n.role = if trial { .Tries } else { .Stands }
+    rest(mut n, now)
+    if !trial { n.term += 1; n.vote = n.me; Disk.vote(n.term, n.me)? }
+    let v = all_votes(n)
+    for m in v { if m != n.me { n.out.push(Mail { from: n.me, to: m, term: if trial { n.term + 1 } else { n.term }, say: .Poll { last: n.last, last_term: n.last_term, trial } }) } }
+    counted(mut n, trial, now)?
+}
+fn counted(mut n: Node, trial: bool, now: u64) needs { Disk } fails { Broken } {
+    if !enough(n, n.yes) { return }
+    if trial { stand(mut n, false, now)?; return }
+    n.role = .Leads
+    n.leader = n.me
+    n.began = n.last + 1
+    n.round = 0
+    n.beat = 0
+    n.peers = []
+    n.lost = []
+    n.joins = []
+    n.comparing = .None
+    n.compared = now
+    peers_for(mut n, now)
+    add(mut n, .Blank, now)?
+}
+fn peers_for(mut n: Node, now: u64) {
+    let all = [m.id for m in members_of(n) if m.id != n.me]
+    for p in n.peers { if !all.contains(p.id) { if p.copy is .Some(c) { n.left.push(c.copy) } } }
+    n.peers.retain { p => all.contains(p.id) }
+    for id in all { if !n.peers.any({ p => p.id == id }) { n.peers.push(Peer { id, next: n.last + 1, heard: now }) } }
+}
+/// Another term has begun, or somebody leads in this one.
+fn follow(mut n: Node, term: u64, leader: u64, now: u64) needs { Disk } fails { Broken } {
+    if term > n.term { n.term = term; n.vote = 0; Disk.vote(term, 0)? }
+    if n.role is .Leads {
+        for w in n.wants { n.done.push((w.tag, .Unsure)) }
+        for g in n.glances { n.done.push((g.tag, .Not { leader: 0 })) }
+        for p in n.peers { if p.copy is .Some(c) { Disk.copy_close(c.copy) } }
+        n.wants = []
+        n.glances = []
+        n.peers = []
+        rest(mut n, now)
+    }
+    n.role = .Follows
+    n.leader = leader
+}
+
+/// Something came from another member.
+pub fn hear(mut n: Node, m: Mail, now: u64) needs { Disk } fails { Broken } {
+    if m.to != n.me { return }
+    if m.say is .Poll { last, last_term, trial } {
+        let fresh = last_term > n.last_term || (last_term == n.last_term && last >= n.last)
+        // While all is well nobody else is wanted.
+        let well = n.role is .Leads || (n.leader != 0 && now - n.heard < PATIENCE)
+        if trial { n.out.push(Mail { from: n.me, to: m.from, term: if fresh && !well && m.term > n.term { m.term } else { n.term }, say: .Vote { yes: fresh && !well && m.term > n.term, trial } }); return }
+        if well && m.term > n.term { return }
+        if m.term > n.term { follow(mut n, m.term, 0, now)? }
+        let yes = m.term == n.term && fresh && (n.vote == 0 || n.vote == m.from) && !(n.role is .Leads)
+        if yes && n.vote == 0 { n.vote = m.from; Disk.vote(n.term, m.from)? }
+        if yes { rest(mut n, now) }
+        say(mut n, m.from, .Vote { yes, trial })
+        return
+    }
+    if m.say is .Vote { yes, trial } {
+        if trial {
+            if n.role is .Tries && yes && m.term == n.term + 1 { if !n.yes.contains(m.from) { n.yes.push(m.from) }; counted(mut n, true, now)? } else if !yes && m.term > n.term { follow(mut n, m.term, 0, now)? }
+            return
+        }
+        if m.term > n.term { follow(mut n, m.term, 0, now)?; return }
+        if n.role is .Stands && yes && m.term == n.term { if !n.yes.contains(m.from) { n.yes.push(m.from) }; counted(mut n, false, now)? }
+        return
+    }
+    if m.say is .Join { me, was } { join(mut n, me, was); return }
+    if m.term < n.term {
+        // It leads no more, or never heard who does.
+        if m.say is .More { .. } || m.say is .Copy { .. } { say(mut n, m.from, .Took { fits: false, last: 0, round: 0 }) }
+        return
+    }
+    if m.term > n.term { follow(mut n, m.term, 0, now)? }
+    match m.say {
+        .More { prev, prev_term, entries, commit, round } => {
+            led(mut n, m.from, now)?
+            if prev > n.last { say(mut n, m.from, .Took { fits: false, last: n.last, round }); return }
+            if prev >= n.first - 1 && term_at(n, prev)? != prev_term { say(mut n, m.from, .Took { fits: false, last: std.num.max(n.commit, prev - 1), round }); return }
+            let at = prev
+            let new: Vec<Entry> = []
+            for e in entries {
+                at += 1
+                if at < n.first || (at <= n.last && new.is_empty() && term_at(n, at)? == e.term) { continue }
+                if at <= n.last && new.is_empty() {
+                    if at <= n.commit { fail Broken { why: "entry $at was agreed on, and is another one now", rotten: true } }
+                    cut(mut n, at)?
+                }
+                new.push(e.clone())
+            }
+            if !new.is_empty() { put(mut n, new)? }
+            n.commit = std.num.max(n.commit, std.num.min(commit, at))
+            say(mut n, m.from, .Took { fits: true, last: at, round })
+        }
+        .Took { fits, last, round } => {
+            let .Some(i) = peer(n, m.from) else { return }
+            n.peers[i].heard = now
+            n.peers[i].round = std.num.max(n.peers[i].round, round)
+            if fits { n.peers[i].has = std.num.max(n.peers[i].has, last); n.peers[i].next = std.num.max(n.peers[i].next, last + 1) } else { n.peers[i].next = std.num.max(n.peers[i].has + 1, std.num.min(n.peers[i].next, last + 1)) }
+        }
+        .Copy { copy, n: part, at, at_term, crew, rows, taken, end } => {
+            led(mut n, m.from, now)?
+            // All up to where it has done them is as the others have it.
+            if at <= n.applied { say(mut n, m.from, .Took { fits: true, last: at, round: 0 }); return }
+            if part == 0 { n.taking = (copy, 0) }
+            // Another one than it needs, such as after a crash, or one that came twice.
+            if n.taking != (copy, part) { say(mut n, m.from, .Copied { copy, next: if n.taking.0 == copy { n.taking.1 } else { 0 } }); return }
+            Disk.take_part(part == 0, rows, taken)?
+            n.taking.1 += 1
+            if end {
+                // What it has after that place stays if it fits, as it may have been counted on.
+                let fits = at <= n.last && at >= n.first && term_at(n, at)? == at_term
+                Disk.take_end(at, at_term, crew, !fits)?
+                n.applied = at
+                n.commit = std.num.max(n.commit, at)
+                n.first = at + 1
+                n.before = at_term
+                if fits { let (later, base): (Vec<(u64, Crew)>, Vec<(u64, Crew)>) = ([x.clone() for x in n.members if x.0 > at], [(at, crew.clone())]); base.append_cloned(later); n.members = base } else { n.last = at; n.last_term = at_term; n.members = [(at, crew.clone())] }
+                n.taking = (0, 0)
+                say(mut n, m.from, .Took { fits: true, last: at, round: 0 })
+            }
+            say(mut n, m.from, .Copied { copy, next: part + 1 })
+        }
+        .Copied { copy, next } => {
+            let .Some(i) = peer(n, m.from) else { return }
+            n.peers[i].heard = now
+            // Anything else was said long ago.
+            if n.peers[i].copy is .Some(c) { if c.copy == copy && (next == c.n + 1 || (next == 0 && c.n > 0)) { let d = c.clone(); d.n = next; d.sent = 0; n.peers[i].copy = .Some(d) } }
+        }
+        .Sum { at, part, sum } => {
+            if peer(n, m.from) is .Some(i) { n.peers[i].heard = now }
+            if n.comparing is .Some(c) { if c.at == at && c.part == part { let d = c.clone(); d.sums.push((m.from, sum.clone())); n.comparing = .Some(d) } }
+        }
+        .Mend => if m.from == n.leader { n.spoilt = true }
+        _ => ()
+    }
+}
+fn led(mut n: Node, by: u64, now: u64) needs { Disk } fails { Broken } { if n.leader != by || !(n.role is .Follows) { follow(mut n, n.term, by, now)? }; n.heard = now; rest(mut n, now) }
+fn peer(n: Node, id: u64) -> Option<u64> { if !(n.role is .Leads) { return .None }; for i in 0..n.peers.len() { if n.peers[i].id == id { return .Some(i) } }; .None }
+
+fn put(mut n: Node, entries: Vec<Entry>) needs { Disk } fails { Broken } {
+    Disk.append(n.last + 1, entries)?
+    for e in entries { n.last += 1; n.last_term = e.term; if e.what is .Members { crew } { n.members.push((n.last, crew.clone())) } }
+}
+fn cut(mut n: Node, from: u64) needs { Disk } fails { Broken } {
+    let term = term_at(n, from - 1)?
+    Disk.cut(from)?
+    n.last = from - 1
+    n.last_term = term
+    n.members.retain { m => m.0 < from }
+}
+fn add(mut n: Node, move what: What, now: u64) needs { Disk } fails { Broken } {
+    let changes = what is .Members { .. }
+    put(mut n, [Entry { term: n.term, what: move what }])?
+    if changes { peers_for(mut n, now) }
+}
+
+/// Something is to be written. The answer to `tag` comes in `done`.
+pub fn want(mut n: Node, tag: u64, id: u64, move ops: Vec<Op>) needs { Disk } fails { Broken } {
+    if !(n.role is .Leads) { n.done.push((tag, .Not { leader: machine_in(n, n.leader) })); return }
+    if crew_of(n).into != 0 { n.done.push((tag, .Not { leader: 0 })); return }
+    put(mut n, [Entry { term: n.term, what: .Write { id, ops: move ops } }])?
+    n.wants.push(Want { tag, at: n.last, term: n.term })
+}
+/// Something is to be looked up, as it is now or later.
+pub fn ask(mut n: Node, tag: u64, move what: Look) {
+    if n.role is .Leads { n.glances.push(Glance { tag, what: move what, round: 0, at: 0 }) } else { n.done.push((tag, .Not { leader: machine_in(n, n.leader) })) }
+}
+fn machine_in(n: Node, id: u64) -> u64 { for m in members_of(n) { if m.id == id { return m.machine } }; 0 }
+
+/// Gives member `i` what it lacks.
+fn feed(mut n: Node, i: u64, now: u64, beat: bool) needs { Disk } fails { Broken } {
+    if i >= n.peers.len() { return }
+    let p = n.peers[i].clone()
+    if p.copy is .Some(c) {
+        if p.has >= c.at || (c.sent != 0 && now - c.sent < 5_000) { if p.has >= c.at { Disk.copy_close(c.copy); n.peers[i].copy = .None; n.peers[i].next = p.has + 1 } else if beat { say(mut n, p.id, .More { prev: 0, prev_term: 0, entries: [], commit: 0, round: n.round }) }; return }
+        let d = c.clone()
+        // Nothing was heard for long: the two may not mean the same part any more, so it begins again.
+        if c.sent != 0 { d.n = 0 }
+        d.sent = now
+        let (rows, taken, end) = Disk.copy_part(c.copy, d.n)?
+        let part = d.n
+        n.peers[i].copy = .Some(d)
+        say(mut n, p.id, .Copy { copy: c.copy, n: part, at: c.at, at_term: c.at_term, crew: c.crew.clone(), rows, taken, end })
+        return
+    }
+    // Nothing was heard of what was sent: it may be lost.
+    if p.next > p.has + 1 && p.sent != 0 && now - p.sent > 1_000 { n.peers[i].next = p.has + 1; n.peers[i].sent = 0 }
+    let next = n.peers[i].next
+    if next < n.first {
+        if now - p.heard > 2 * PATIENCE { if beat { say(mut n, p.id, .More { prev: 0, prev_term: 0, entries: [], commit: 0, round: n.round }) }; return }
+        // All that has been done so far, as it is on the disk at this moment.
+        let base = Crew { all: [] }
+        for (at, crew) in n.members { if at <= n.applied { base = crew.clone() } }
+        n.peers[i].copy = .Some(Copying { copy: Disk.copy_open()?, at: n.applied, at_term: term_at(n, n.applied)?, crew: base })
+        feed(mut n, i, now, beat)?
+        return
+    }
+    let go = next <= n.last && next <= p.has + AHEAD
+    if !go && !beat { return }
+    let entries: Vec<Entry> = []
+    let size: u64 = 0
+    let at = next
+    while go && at <= n.last && size < LOAD && entries.len() < AHEAD { let e = Disk.entry(at)?; size += weight(e); entries.push(e); at += 1 }
+    if !entries.is_empty() { n.peers[i].next = at; n.peers[i].sent = now }
+    say(mut n, p.id, .More { prev: next - 1, prev_term: term_at(n, next - 1)?, entries, commit: n.commit, round: n.round })
+}
+fn weight(e: Entry) -> u64 { let s: u64 = 32; if e.what is .Write { ops, .. } { for o in ops { s += match o { .Put { key, value } => key.len + value.len(), .Once { key, value } => key.len + value.len(), .Drop { key } => key.len } + 16 } }; s }
+
+/// What most have counts, if it is of this term: with that all before it does, too.
+fn agree(mut n: Node, now: u64) needs { Disk } fails { Broken } {
+    let at = n.last
+    for v in [votes_in(n), before_in(n)] {
+        if v.is_empty() { continue }
+        let has: Vec<u64> = [p.has for p in n.peers if v.contains(p.id)]
+        if v.contains(n.me) { has.push(n.last) }
+        if has.len() < most(v.len()) { return }
+        has.sort_by { a, b => b.cmp(a) }
+        at = std.num.min(at, has[most(v.len()) - 1])
+    }
+    if at > n.commit && term_at(n, at)? == n.term {
+        n.commit = at
+        // Those who have it are told at once, so that they are not behind.
+        n.beat = 0
+    }
+    let _ = now
+}
+fn carry_out(mut n: Node, now: u64) needs { Disk } fails { Broken } {
+    while n.applied < n.commit {
+        let at = n.applied + 1
+        let e = Disk.entry(at)?
+        if e.what is .Write { id, ops } {
+            let did = Disk.apply(at, id, ops)?
+            while !n.wants.is_empty() && n.wants[0].at <= at { let w = n.wants.remove(0) catch { _ => break }; n.done.push((w.tag, if w.at == at && w.term == e.term { .Done { did: did.clone() } } else { .Unsure })) }
+        }
+        n.applied = at
+        if e.what is .Compare { part } {
+            Disk.applied(at)?
+            let sum = Disk.sum(part)?
+            if n.role is .Leads { n.comparing = .Some(Comparing { at, part, since: now, sums: [(n.me, sum)] }) } else if n.leader != 0 { say(mut n, n.leader, .Sum { at, part, sum }) }
+        }
+        // One that is no member any more has nothing to lead.
+        if e.what is .Members { crew } { if n.role is .Leads && crew.was.is_empty() && !crew.all.any({ m => m.id == n.me && m.votes }) { Disk.applied(at)?; follow(mut n, n.term, 0, now)?; return } }
+    }
+    Disk.applied(n.applied)?
+    if n.over == 0 && n.members.any({ m => m.0 <= n.applied && m.1.over }) { n.over = now }
+    if n.applied >= n.first + 2 * n.rules.stay { let to = n.applied - n.rules.stay; let t = term_at(n, to)?; Disk.forget(to, t)?; n.first = to + 1; n.before = t; let base = 0u64; for i in 0..n.members.len() { if n.members[i].0 <= to { base = i } }; n.members = [n.members[i].clone() for i in base..n.members.len()] }
+}
+/// Answers those who look something up, once it is certain that nobody else has led meanwhile.
+fn glance(mut n: Node) needs { Disk } fails { Broken } {
+    if !(n.role is .Leads) || n.glances.is_empty() || n.commit < n.began { return }
+    let left: Vec<Glance> = []
+    for g in n.glances {
+        let seen = [p.id for p in n.peers if p.round >= g.round]
+        seen.push(n.me)
+        // It may have been asked before this one knew how far all was agreed on.
+        if g.round == 0 || !enough(n, seen) || n.applied < std.num.max(g.at, n.began) { left.push(g.clone()); continue }
+        n.done.push((g.tag, .Found { rows: Disk.look(g.what)? }))
+    }
+    n.glances = left
+}
