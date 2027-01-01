@@ -125,13 +125,11 @@ const USAGE: str = "in the folder of a machine that runs:
 helix put NAME VALUE | once NAME VALUE | get NAME | drop NAME | list [BEGINNING] | state
 helix bench | hammer WRITERS SECONDS
 anywhere:
-helix restore BACKUP FILE MACHINE [PLACE]      makes a new group of a backup, which begins with that machine
-helix sim FROM TO [rot | two]                  tries it with pretended machines and trouble, or with two groups that meet\n"
+helix restore BACKUP FILE MACHINE [PLACE]      makes a new group of a backup, which begins with that machine\n"
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = [b.to_str() ?? "" for b in std.os.args_bytes()]
     if args.is_empty() { return wrong(USAGE) }
-    if args[0] == "sim" && args.len() > 2 { return sim(args) }
     if args[0] == "restore" {
         if args.len() < 4 { return wrong(USAGE) }
         let me = std.sys.Clock.wall().ns.to_u64() >> 10
@@ -143,17 +141,3 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 fn wrong(t: str) -> u8 needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(t); 1 }
 fn said(t: str) -> u8 needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(t); 0 }
-fn sim(words: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let from = std.num.parse_u64(words[1].clone()) ?? 0
-    let to = std.num.parse_u64(words[2].clone()) ?? 0
-    let bad_ones: u64 = 0
-    for seed in from..to {
-        let two = words.len() > 3 && words[3] == "two"
-        let (story, bad) = if two { helix.play_two(seed, match seed % 4 { 0 => .First, 1 => .Both, 2 => .Late, _ => .Neither }) } else { helix.play(seed, words.len() > 3) }
-        if !bad.is_empty() { bad_ones += 1 }
-        if !bad.is_empty() || seed < from + 3 { let _ = said("seed $seed: $story\n") }
-        for b in bad { let _ = said("  $b\n") }
-    }
-    let _ = said("$bad_ones of ${to - from} went wrong\n")
-    if bad_ones == 0 { 0 } else { 1 }
-}

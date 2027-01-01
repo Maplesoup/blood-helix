@@ -62,6 +62,10 @@ fn walk(seed: u64, steps: u64, crashes: || -> () from {}) -> Vec<str> needs { Di
     out
 }
 
+/// What was not synced is gone, as after a crash.
+fn undo(book: std.sync.Mutex<Book>) needs { std.sys.Fs } {
+    book.with { mut b => if b.open { let _ = try tell(mut b.db, "ROLLBACK", []); b.open = false }; b.tail = []; b.heavy = 0; if move (try facts_in(mut b.db)) is .Ok(m) { b.facts = move m } }
+}
 fn walk_in(book: std.sync.Mutex<Book>, seed: u64, steps: u64) -> Vec<str> needs { std.sys.Fs } { provide { Disk.Sqlite(book) } { walk(seed, steps, { => undo(book) }) } }
 
 test "a file keeps what the pretended disk keeps" {

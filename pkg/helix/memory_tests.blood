@@ -15,10 +15,6 @@ pub fn crash(all: std.sync.Shared<std.sync.Mutex<Shelf>>) { std.sync.Shared.with
 pub fn rot(all: std.sync.Shared<std.sync.Mutex<Shelf>>, dice: u64) -> bool { std.sync.Shared.with(all) { a => a.with { mut x => let ks = [k.clone() for (k, _) in x.now.rows.entries()]; if ks.is_empty() { false } else { let k = ks[dice % ks.len()].clone(); let v: Vec<u8> = [255u8]; x.now.rows.insert(k.clone(), v.clone()); x.safe.rows.insert(k, v); true } } } }
 pub fn plate(all: std.sync.Shared<std.sync.Mutex<Shelf>>) -> Plate { std.sync.Shared.with(all) { a => a.with { mut x => x.safe.clone() } } }
 
-fn bytes_of<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
-fn entry_of(b: Vec<u8>) -> Entry fails { Broken } { try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => fail Broken { why: "an entry can not be read", rotten: true } } }
-fn none(at: u64) -> Broken { Broken { why: "entry $at is not there", rotten: true } }
-
 fn members_in(p: Plate) -> Vec<(u64, Crew)> fails { Broken } {
     let v = [(p.k.first - 1, p.base.clone())]
     for i in 0..p.log.len() { if entry_of(p.log[i].1)?.what is .Members { crew } { v.push((p.k.first + i, crew.clone())) } }

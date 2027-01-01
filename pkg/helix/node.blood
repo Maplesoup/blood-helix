@@ -73,7 +73,7 @@ pub fn settle(mut n: Node, now: u64) needs { Disk } fails { Broken } {
         let beat = now - n.beat >= BEAT
         if beat { n.beat = now }
         for i in 0..n.peers.len() { feed(mut n, i, now, beat)? }
-        agree(mut n, now)?
+        agree(mut n)?
     }
     carry_out(mut n, now)?
     glance(mut n)?
@@ -308,7 +308,7 @@ fn feed(mut n: Node, i: u64, now: u64, beat: bool) needs { Disk } fails { Broken
 fn weight(e: Entry) -> u64 { let s: u64 = 32; if e.what is .Write { ops, .. } { for o in ops { s += match o { .Put { key, value } => key.len + value.len(), .Once { key, value } => key.len + value.len(), .Drop { key } => key.len } + 16 } }; s }
 
 /// What most have counts, if it is of this term: with that all before it does, too.
-fn agree(mut n: Node, now: u64) needs { Disk } fails { Broken } {
+fn agree(mut n: Node) needs { Disk } fails { Broken } {
     let at = n.last
     for v in [votes_in(n), before_in(n)] {
         if v.is_empty() { continue }
@@ -323,15 +323,16 @@ fn agree(mut n: Node, now: u64) needs { Disk } fails { Broken } {
         // Those who have it are told at once, so that they are not behind.
         n.beat = 0
     }
-    let _ = now
 }
 fn carry_out(mut n: Node, now: u64) needs { Disk } fails { Broken } {
+    // Of those that wait, how many have been answered: they are in the order of the list.
+    let over: u64 = 0
     while n.applied < n.commit {
         let at = n.applied + 1
         let e = Disk.entry(at)?
         if e.what is .Write { id, ops } {
             let did = Disk.apply(at, id, ops)?
-            while !n.wants.is_empty() && n.wants[0].at <= at { let w = n.wants.remove(0) catch { _ => break }; n.done.push((w.tag, if w.at == at && w.term == e.term { .Done { did: did.clone() } } else { .Unsure })) }
+            while over < n.wants.len() && n.wants[over].at <= at { let w = n.wants[over]; n.done.push((w.tag, if w.at == at && w.term == e.term { .Done { did: did.clone() } } else { .Unsure })); over += 1 }
         }
         n.applied = at
         if e.what is .Compare { part } {
@@ -342,6 +343,7 @@ fn carry_out(mut n: Node, now: u64) needs { Disk } fails { Broken } {
         // One that is no member any more has nothing to lead.
         if e.what is .Members { crew } { if n.role is .Leads && crew.was.is_empty() && !crew.all.any({ m => m.id == n.me && m.votes }) { Disk.applied(at)?; follow(mut n, n.term, 0, now)?; return } }
     }
+    if over > 0 { n.wants = n.wants[over..n.wants.len()].to_vec() }
     Disk.applied(n.applied)?
     if n.over == 0 && n.members.any({ m => m.0 <= n.applied && m.1.over }) { n.over = now }
     if n.applied >= n.first + 2 * n.rules.stay { let to = n.applied - n.rules.stay; let t = term_at(n, to)?; Disk.forget(to, t)?; n.first = to + 1; n.before = t; let base = 0u64; for i in 0..n.members.len() { if n.members[i].0 <= to { base = i } }; n.members = [n.members[i].clone() for i in base..n.members.len()] }

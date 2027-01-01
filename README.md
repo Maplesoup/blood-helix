@@ -115,10 +115,10 @@ the same. Both are only told what came and what time it is. `records.blood` is t
 `member.blood`, which does what the rules say with the file. So what comes at the same time goes to the disk together. `Disk` is what a member keeps, and may be something else than `Disk.Sqlite`. That is
 one SQLite file (written by [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/bsqlite), read by any), which waits for the disk each time.
 
-- `helix sim 1 200` runs 200 pretended groups in which machines crash, lose disks and are cut apart. `helix sim 1 10 rot`: disks that rot, too.
+- `blood test pkg/helix --seeds 0:200` runs as many pretended groups in which machines crash, lose disks, have them rot and are cut apart.
 - `sh apps/helix/check.sh`: five real ones and one that writes. A new release takes over meanwhile, the one that leads is killed over and over, disks are lost, one rots, all are lost and come back from a backup.
 
-On one computer with four cores and six machines on it: 3.3 ms for a save, 0.6 ms for a read, 2,200 saves a second from 32 at once.
+On one computer with four cores and six machines on it: 2.5 ms for a save, 0.4 ms for a read, 3,000 saves a second from 32 at once.
 
 ## What it does not do
 

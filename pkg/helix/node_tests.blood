@@ -1,15 +1,15 @@
 namespace helix
 
-test "whatever goes wrong, what was saved is there once and everywhere" { for seed in 1u64..7u64 { let (_, bad) = play(seed, false); assert bad.is_empty() } }
-test "a record that rots is found and made good" { for seed in 1u64..3u64 { let (_, bad) = play(seed, true); assert bad.is_empty() } }
+test "whatever goes wrong, what was saved is there once and everywhere" (seed: u64) { let (_, bad) = play(seed, false); assert bad.is_empty() }
+test "a record that rots is found and made good" (seed: u64) { let (_, bad) = play(seed, true); assert bad.is_empty() }
 test "nobody founds a group while one that is there has yet to open its file" {
     let a = About { group: 0, me: Member { id: 7, machine: 2, place: "", votes: false }, base: Crew { all: [] }, sees: [] }
     assert all_told([.Got(.Some(a.clone())), .Down])
     assert !all_told([.Got(.Some(a.clone())), .Got(.None)])
     assert !all_told([.Got(.Some(a)), .TooLate])
 }
-test "two groups that began apart become one if one of them has nothing, and else both keep what they have" {
-    for seed in 1u64..4u64 { for kind in [Apart.First, .Both, .Late, .Neither] { let (_, bad) = play_two(seed, kind); assert bad.is_empty() } }
+test "two groups that began apart become one if one of them has nothing, and else both keep what they have" (seed: u64) {
+    for kind in [Apart.First, .Both, .Late, .Neither] { let (_, bad) = play_two(seed, kind); assert bad.is_empty() }
 }
 test "a group that has nothing goes over whatever is under way, but for a record" {
     for write in [false, true] {
