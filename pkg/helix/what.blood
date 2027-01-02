@@ -70,10 +70,12 @@ pub enum Reply {
     Unsure
     State { state: State }
 }
+/// Bytes in one list, by names and values: no more comes after that many. Who wants the rest asks for what comes after.
+pub const LIST_BYTES: u64 = 8_388_608
 @derive(bind.Pack, std.Eq, std.Show)
 pub enum Look {
     Get { key: str }
-    /// Those that begin with `below` and come after `after`, in order. `values`: with what they are, or else only the names.
+    /// Those that begin with `below` and come after `after`, in order. `values`: with what they are, or else only the names. Fewer than `most` are all, unless they come to more than [[LIST_BYTES]].
     List { below: str, after: str, most: u64, values: bool }
     Counts
 }

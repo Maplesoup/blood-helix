@@ -24,8 +24,6 @@ const COPY_ROWS: i64 = 500
 /// Bytes and entries that stay in memory.
 const TAIL_BYTES: u64 = 4_194_304
 const TAIL: u64 = 4_096
-/// Bytes in one answer: who wants more asks for what comes after.
-const LIST_BYTES: u64 = 8_388_608
 
 fn bytes_of<T: bind.Pack>(x: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(x, mut b.items); b }
 fn entry_of(b: Vec<u8>) -> Entry fails { Broken } { try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824)?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => fail Broken { why: "an entry can not be read", rotten: true } } }
